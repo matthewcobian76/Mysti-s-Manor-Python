@@ -37,7 +37,10 @@ SELECTED_BORDER = (235, 205, 120)
 SHOP_CARD_BG = (46, 42, 58)
 SHOP_CARD_DISABLED = (48, 45, 52)
 
-
+STATION_EMPTY = (55, 145, 75)
+STATION_VALID = (80, 210, 110)
+STATION_INVALID = (110, 80, 80)
+STATION_OCCUPIED = (65, 95, 75)
 
 @dataclass
 class Button:
@@ -98,12 +101,66 @@ class PygameApp:
         self.game = GameState()
         self.message = "New game started."
 
+        self.show_move_screen = False
+        self.selected_move_location: tuple[str, int] | None = None
+
         self.show_pool_screen = False
         self.pool_scroll = 0
         self.selected_shop_index = 0
+        self.show_upgrade_screen = False
 
         self.buttons: list[Button] = []
         self.running = True
+
+        self.rearrange_mode = False
+
+        self.dragging_move_location: tuple[str, int] | None = None
+        self.dragging_character = None
+        self.drag_mouse_pos = (0, 0)
+
+        self.room_character_hitboxes = []
+        self.room_drop_hitboxes = []
+        self.station_drop_hitboxes = []
+        self.station_character_hitboxes = []
+
+        self.ability_mode = False
+        self.selected_ability_user_uid: int | None = None
+        self.ability_icon_hitboxes = []
+        self.ability_user_hitboxes = []
+
+
+    def open_move_screen(self) -> None:
+        self.enter_rearrange_mode()
+
+    def close_move_screen(self) -> None:
+        self.show_move_screen = False
+        self.selected_move_location = None
+
+    def finish_move_screen(self) -> None:
+        self.message = self.game.skip_move_opportunity()
+        self.show_move_screen = False
+        self.selected_move_location = None
+
+    def select_move_character(self, room_name: str, index: int) -> None:
+        self.selected_move_location = (room_name, index)
+
+    def move_selected_character_to_room(self, destination_room_name: str) -> None:
+        if self.selected_move_location is None:
+            self.message = "Select a character first."
+            return
+
+        source_room_name, source_index = self.selected_move_location
+
+        self.message = self.game.move_character_to_room(
+            source_room_name,
+            source_index,
+            destination_room_name,
+        )
+
+        self.selected_move_location = None
+
+        if not self.game.move_opportunity_available:
+            self.show_move_screen = False
 
     def run(self) -> None:
         while self.running:
@@ -122,19 +179,496 @@ class PygameApp:
 
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
-                    if self.show_pool_screen:
+                    if self.ability_mode:
+                        self.exit_ability_mode()
+                    elif self.rearrange_mode:
+                        self.exit_rearrange_mode()
+                    elif self.show_pool_screen:
                         self.show_pool_screen = False
+                    if self.rearrange_mode:
+                        self.exit_rearrange_mode()
+                    elif self.show_pool_screen:
+                        self.show_pool_screen = False
+                    elif self.show_upgrade_screen:
+                        self.show_upgrade_screen = False
+                    elif self.show_move_screen:
+                        self.show_move_screen = False
+                        self.selected_move_location = None
                     else:
                         self.running = False
+
+                elif event.key == pygame.K_r:
+                    self.toggle_rearrange_mode()
 
             if self.show_pool_screen and event.type == pygame.MOUSEWHEEL:
                 self.pool_scroll += event.y * 28
                 self.pool_scroll = min(self.pool_scroll, 0)
 
+            if self.handle_ability_mouse_event(event):
+                continue
+
+            if self.handle_rearrange_mouse_event(event):
+                continue
+
             for button in list(self.buttons):
                 if button.handle_event(event):
                     break
 
+
+    def clear_ability_state(self) -> None:
+        self.ability_mode = False
+        self.selected_ability_user_uid = None
+
+
+    def exit_ability_mode(self) -> None:
+        self.clear_ability_state()
+
+    def clear_drag_state(self) -> None:
+        self.dragging_move_location = None
+        self.dragging_character = None
+
+    def enter_rearrange_mode(self) -> None:
+        self.clear_ability_state()
+        if self.game.phase != Phase.ROUND:
+            self.message = "You can only rearrange during a round."
+            return
+
+        if not self.game.move_opportunity_available:
+            self.message = "No rearrange opportunity is currently available."
+            return
+
+        self.rearrange_mode = True
+        self.show_pool_screen = False
+        self.show_upgrade_screen = False
+        self.show_move_screen = False
+        self.clear_drag_state()
+
+    def exit_rearrange_mode(self) -> None:
+        self.rearrange_mode = False
+        self.clear_drag_state()
+
+    def finish_rearrange_opportunity(self) -> None:
+        self.message = self.game.skip_move_opportunity()
+        self.exit_rearrange_mode()
+
+    def toggle_rearrange_mode(self) -> None:
+        if self.rearrange_mode:
+            self.exit_rearrange_mode()
+        else:
+            self.enter_rearrange_mode()
+
+    def find_character_hitbox_at_pos(self, pos: tuple[int, int]):
+        # Stationed characters should be checked first because their station
+        # cards may overlap normal room slots.
+        for rect, room_name, occupant_index, character in reversed(self.station_character_hitboxes):
+            if rect.collidepoint(pos):
+                return room_name, occupant_index, character
+
+        for rect, room_name, occupant_index, character in reversed(self.room_character_hitboxes):
+            if rect.collidepoint(pos):
+                return room_name, occupant_index, character
+
+        return None
+    
+    def find_ability_icon_at_pos(self, pos: tuple[int, int]):
+        for rect, character in reversed(self.ability_icon_hitboxes):
+            if rect.collidepoint(pos):
+                return character
+
+        return None
+
+    def handle_ability_mouse_event(self, event: pygame.event.Event) -> bool:
+        if self.game.phase != Phase.ROUND:
+            return False
+
+        if self.show_pool_screen or self.show_upgrade_screen or self.show_move_screen:
+            return False
+
+        if self.rearrange_mode:
+            return False
+
+        if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
+            return False
+
+        clicked_ability_user = self.find_ability_user_at_pos(event.pos)
+
+        if clicked_ability_user is not None:
+            if self.game.character_has_usable_ability(clicked_ability_user):
+                self.ability_mode = True
+                self.selected_ability_user_uid = clicked_ability_user.uid
+                self.message = (
+                    f"{clicked_ability_user.name} selected.\n"
+                    f"Click a target for {clicked_ability_user.ability_name}, "
+                    f"or press Esc to cancel."
+                )
+                return True
+
+        if self.ability_mode:
+            if self.selected_ability_user_uid is None:
+                self.clear_ability_state()
+                return True
+
+            target_result = self.find_character_hitbox_at_pos(event.pos)
+
+            if target_result is None:
+                self.message = "Select a target character, or press Esc to cancel."
+                return True
+
+            _, _, target = target_result
+
+            if target.uid == self.selected_ability_user_uid:
+                self.message = "Boot cannot target the character using it."
+                return True
+
+            self.message = self.game.use_active_ability(
+                self.selected_ability_user_uid,
+                target.uid
+            )
+
+            self.clear_ability_state()
+            return True
+
+        return False
+
+
+    def find_room_drop_target_at_pos(self, pos: tuple[int, int]) -> str | None:
+        for room_name, rect in reversed(self.room_drop_hitboxes):
+            if rect.collidepoint(pos):
+                return room_name
+
+        return None
+    
+    def find_station_drop_target_at_pos(self, pos: tuple[int, int]) -> str | None:
+        for station_id, rect in reversed(self.station_drop_hitboxes):
+            if rect.collidepoint(pos):
+                return station_id
+
+        return None
+
+    def handle_rearrange_mouse_event(self, event: pygame.event.Event) -> bool:
+        if not self.rearrange_mode:
+            return False
+
+        if self.show_pool_screen or self.show_upgrade_screen or self.show_move_screen:
+            return False
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            result = self.find_character_hitbox_at_pos(event.pos)
+
+            if result is None:
+                return False
+
+            room_name, occupant_index, character = result
+
+            self.dragging_move_location = (room_name, occupant_index)
+            self.dragging_character = character
+            self.drag_mouse_pos = event.pos
+
+            return True
+
+        if event.type == pygame.MOUSEMOTION:
+            if self.dragging_character is not None:
+                self.drag_mouse_pos = event.pos
+                return True
+
+        if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            if self.dragging_move_location is None or self.dragging_character is None:
+                return False
+
+            source_room_name, source_index = self.dragging_move_location
+
+            destination_station_id = self.find_station_drop_target_at_pos(event.pos)
+
+            if destination_station_id is not None:
+                self.message = self.game.move_character_to_station(
+                    source_room_name,
+                    source_index,
+                    destination_station_id,
+                )
+            else:
+                destination_room_name = self.find_room_drop_target_at_pos(event.pos)
+
+                if destination_room_name is None:
+                    self.message = "Move canceled. Drop a character onto a room or station."
+                    self.clear_drag_state()
+                    return True
+
+                self.message = self.game.move_character_to_room(
+                    source_room_name,
+                    source_index,
+                    destination_room_name,
+                )
+
+            self.clear_drag_state()
+
+            if not self.game.move_opportunity_available:
+                self.exit_rearrange_mode()
+
+            return True
+
+        return False
+
+
+    def draw_move_overlay(self) -> None:
+        overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 180))
+        self.screen.blit(overlay, (0, 0))
+
+        panel_rect = pygame.Rect(80, 55, 1120, 610)
+        draw_panel(self.screen, panel_rect)
+
+        draw_text(self.screen, "Rearrange Manor", self.title_font, TEXT, (110, 82))
+
+        summary = (
+            f"Moves remaining: {self.game.moves_remaining}    "
+            f"Select a character, then choose a destination room."
+        )
+        draw_text(self.screen, summary, self.font, TEXT, (110, 130))
+
+        characters_rect = pygame.Rect(110, 175, 680, 390)
+        rooms_rect = pygame.Rect(820, 175, 340, 390)
+
+        draw_panel(self.screen, characters_rect)
+        draw_panel(self.screen, rooms_rect)
+
+        draw_text(self.screen, "Characters", self.font, TEXT, (130, 195))
+        draw_text(self.screen, "Destination Rooms", self.font, TEXT, (840, 195))
+
+        self.draw_move_character_grid(pygame.Rect(130, 230, 640, 315))
+        self.draw_move_destination_rooms(pygame.Rect(840, 230, 300, 315))
+
+        self.add_button(
+            pygame.Rect(350, 590, 240, 50),
+            "Close",
+            self.close_move_screen,
+        )
+
+        self.add_button(
+            pygame.Rect(620, 590, 300, 50),
+            "Done / Skip Remaining Moves",
+            self.finish_move_screen,
+        )
+
+    def draw_move_character_grid(self, area: pygame.Rect) -> None:
+        locations = self.game.movable_character_locations()
+
+        if not locations:
+            draw_text_centered(
+                self.screen,
+                "No characters in the manor.",
+                self.font,
+                MUTED_TEXT,
+                area,
+            )
+            return
+
+        columns = 3
+        gap = 8
+        card_width = (area.width - gap * (columns - 1)) // columns
+        card_height = 72
+
+        for index, (room_name, occupant_index, character) in enumerate(locations):
+            row = index // columns
+            col = index % columns
+
+            x = area.x + col * (card_width + gap)
+            y = area.y + row * (card_height + gap)
+
+            rect = pygame.Rect(x, y, card_width, card_height)
+
+            if rect.bottom > area.bottom:
+                break
+
+            selected = self.selected_move_location == (room_name, occupant_index)
+
+            self.draw_move_character_card(
+                rect,
+                room_name,
+                occupant_index,
+                character,
+                selected,
+            )
+
+            self.register_click_area(
+                rect,
+                lambda rn=room_name, idx=occupant_index: self.select_move_character(rn, idx),
+                enabled=True,
+            )
+
+    def draw_move_character_card(
+        self,
+        rect: pygame.Rect,
+        room_name: str,
+        occupant_index: int,
+        character,
+        selected: bool,
+    ) -> None:
+        accent = NEGATIVE_ACCENT if character.negative else SAFE_ACCENT
+
+        pygame.draw.rect(self.screen, CARD_BG, rect, border_radius=8)
+
+        border_color = SELECTED_BORDER if selected else accent
+        border_width = 4 if selected else 2
+        pygame.draw.rect(self.screen, border_color, rect, width=border_width, border_radius=8)
+
+        name_rect = pygame.Rect(rect.x + 8, rect.y + 6, rect.width - 16, 20)
+        draw_text_centered(
+            self.screen,
+            character.name[:18],
+            self.small_font,
+            TEXT,
+            name_rect,
+        )
+
+        class_rect = pygame.Rect(rect.x + 8, rect.y + 27, rect.width - 16, 18)
+        draw_text_centered(
+            self.screen,
+            character.character_class[:18],
+            self.small_font,
+            MUTED_TEXT,
+            class_rect,
+        )
+
+        room_rect = pygame.Rect(rect.x + 8, rect.y + 48, rect.width - 16, 18)
+        draw_text_centered(
+            self.screen,
+            room_name,
+            self.small_font,
+            accent,
+            room_rect,
+        )
+
+    def draw_move_destination_rooms(self, area: pygame.Rect) -> None:
+        gap = 12
+        card_height = 86
+
+        for index, room_name in enumerate(self.game.ROOM_ORDER):
+            room = self.game.rooms[room_name]
+
+            x = area.x
+            y = area.y + index * (card_height + gap)
+
+            rect = pygame.Rect(x, y, area.width, card_height)
+
+            enabled = False
+
+            if self.selected_move_location is not None:
+                source_room_name, source_index = self.selected_move_location
+                enabled = self.game.can_move_character_to_room(
+                    source_room_name,
+                    source_index,
+                    room_name,
+                )
+
+            self.draw_move_destination_card(rect, room_name, enabled)
+
+            self.register_click_area(
+                rect,
+                lambda rn=room_name: self.move_selected_character_to_room(rn),
+                enabled=enabled,
+            )
+
+    def draw_move_destination_card(
+        self,
+        rect: pygame.Rect,
+        room_name: str,
+        enabled: bool,
+    ) -> None:
+        room = self.game.rooms[room_name]
+
+        bg_color = SHOP_CARD_BG if enabled else SHOP_CARD_DISABLED
+
+        pygame.draw.rect(self.screen, bg_color, rect, border_radius=8)
+
+        mouse_pos = pygame.mouse.get_pos()
+        hovered = rect.collidepoint(mouse_pos)
+
+        border_color = SELECTED_BORDER if hovered and enabled else BORDER
+        border_width = 4 if hovered and enabled else 2
+
+        pygame.draw.rect(self.screen, border_color, rect, width=border_width, border_radius=8)
+
+        if not room.unlocked:
+            status = "LOCKED"
+        elif not room.has_space():
+            status = "FULL"
+        else:
+            status = "Can move here" if enabled else "Select character first"
+
+        title = f"{room.name}  {len(room.occupants)}/{room.capacity}"
+
+        title_rect = pygame.Rect(rect.x + 10, rect.y + 10, rect.width - 20, 24)
+        draw_text_centered(
+            self.screen,
+            title,
+            self.font,
+            TEXT if room.unlocked else MUTED_TEXT,
+            title_rect,
+        )
+
+        status_rect = pygame.Rect(rect.x + 10, rect.y + 45, rect.width - 20, 24)
+        draw_text_centered(
+            self.screen,
+            status,
+            self.small_font,
+            SAFE_ACCENT if enabled else MUTED_TEXT,
+            status_rect,
+        )
+
+
+    def draw_ability_banner(self) -> None:
+        banner_rect = pygame.Rect(30, 545, 830, 45)
+
+        pygame.draw.rect(self.screen, PANEL_DARK, banner_rect, border_radius=8)
+        pygame.draw.rect(self.screen, SELECTED_BORDER, banner_rect, width=2, border_radius=8)
+
+        user = None
+        if self.selected_ability_user_uid is not None:
+            user = self.game.character_by_uid(self.selected_ability_user_uid)
+
+        if user is None:
+            text = "ABILITY MODE: Select a target. Press Esc to cancel."
+        else:
+            text = (
+                f"ABILITY MODE: {user.name} using {user.ability_name}. "
+                f"Click a target character. Press Esc to cancel."
+            )
+
+        draw_text_centered(
+            self.screen,
+            text,
+            self.small_font,
+            TEXT,
+            banner_rect.inflate(-12, -8),
+        )
+
+    def find_ability_user_at_pos(self, pos: tuple[int, int]):
+        for rect, character in reversed(self.ability_user_hitboxes):
+            if rect.collidepoint(pos):
+                return character
+
+        return None
+
+    def draw_rearrange_banner(self) -> None:
+        banner_rect = pygame.Rect(30, 545, 830, 45)
+
+        pygame.draw.rect(self.screen, PANEL_DARK, banner_rect, border_radius=8)
+        pygame.draw.rect(self.screen, SELECTED_BORDER, banner_rect, width=2, border_radius=8)
+
+        text = (
+            f"REARRANGE MODE: Drag characters to another room or station. "
+            f"Moves remaining: {self.game.moves_remaining}. "
+            f"Press R or Esc to exit."
+        )
+
+        draw_text_centered(
+            self.screen,
+            text,
+            self.small_font,
+            TEXT,
+            banner_rect.inflate(-12, -8),
+        )
+    
     def draw(self) -> None:
         self.buttons = []
         self.screen.fill(BG)
@@ -147,19 +681,36 @@ class PygameApp:
             self.draw_game_over_screen()
 
         if self.show_pool_screen:
+            self.buttons = []
             self.draw_pool_overlay()
+        elif self.show_upgrade_screen:
+            self.buttons = []
+            self.draw_upgrade_overlay()
 
     # ---------- Screen actions ----------
 
     def draw_character(self) -> None:
         self.message = self.game.draw_character()
 
+        if self.game.phase != Phase.ROUND:
+            self.clear_ability_state()
+
     def bank_round(self) -> None:
         self.message = self.game.bank_round()
 
+        if self.game.phase != Phase.ROUND:
+            self.clear_ability_state()
+
     def open_pool_screen(self) -> None:
         self.show_pool_screen = True
+        self.show_upgrade_screen = False
+        self.show_move_screen = False
         self.pool_scroll = 0
+
+    def open_upgrade_screen(self) -> None:
+        self.show_upgrade_screen = True
+        self.show_pool_screen = False
+        self.show_move_screen = False
 
     def close_pool_screen(self) -> None:
         self.show_pool_screen = False
@@ -173,13 +724,19 @@ class PygameApp:
 
     def continue_round(self) -> None:
         self.message = self.game.continue_to_next_round()
+        self.clear_ability_state()
 
     def start_new_game(self) -> None:
         self.game.start_new_game()
         self.message = "New game started."
+        self.clear_ability_state()
+        self.rearrange_mode = False
+        self.clear_drag_state()
         self.show_pool_screen = False
         self.pool_scroll = 0
         self.selected_shop_index = 0
+        self.show_move_screen = False
+        self.selected_move_location = None
 
     # ---------- Main round screen ----------
 
@@ -192,6 +749,14 @@ class PygameApp:
         draw_text(self.screen, "Manor Layout", self.font, TEXT, (50, 130))
 
         self.draw_manor_rooms(pygame.Rect(50, 160, 790, 350))
+        if self.rearrange_mode:
+            self.draw_rearrange_banner()
+            self.draw_station_hover_tooltip()
+        if self.ability_mode:
+            self.draw_ability_banner()
+        elif self.rearrange_mode:
+            self.draw_rearrange_banner()
+            self.draw_station_hover_tooltip()
 
         draw_panel(self.screen, pygame.Rect(890, 110, 360, 430))
         draw_text(self.screen, "Round Status", self.font, TEXT, (910, 130))
@@ -208,6 +773,11 @@ class PygameApp:
             else:
                 room_lines.append(f"{room.name}: LOCKED")
 
+        if self.game.move_opportunity_available:
+            move_status = f"Available, {self.game.moves_remaining} moves"
+        else:
+            move_status = f"In {self.game.draws_until_move_opportunity()} draws"
+
         status_text = (
             f"Round rewards:\n"
             f"{self.game.round_points} points\n"
@@ -216,7 +786,25 @@ class PygameApp:
             f"{self.game.negative_count} / {self.game.NEGATIVE_LIMIT}\n\n"
             f"Remaining draw pool:\n"
             f"{len(self.game.round_draw_pool)} copies\n\n"
+            f"Rearrange:\n"
+            f"{move_status}\n\n"
             + "\n".join(room_lines)
+        )
+
+        if self.rearrange_mode:
+            rearrange_button_text = "Done / Skip Moves"
+            rearrange_button_action = self.finish_rearrange_opportunity
+            rearrange_button_enabled = True
+        else:
+            rearrange_button_text = f"Rearrange Manor\n{self.game.moves_remaining} moves"
+            rearrange_button_action = self.open_move_screen
+            rearrange_button_enabled = self.game.move_opportunity_available
+
+        self.add_button(
+            pygame.Rect(910, 465, 320, 50),
+            rearrange_button_text,
+            rearrange_button_action,
+            enabled=rearrange_button_enabled,
         )
 
         draw_wrapped_text(
@@ -247,6 +835,13 @@ class PygameApp:
         )
 
     def draw_manor_rooms(self, area: pygame.Rect) -> None:
+        self.room_character_hitboxes = []
+        self.room_drop_hitboxes = []
+        self.station_drop_hitboxes = []
+        self.station_character_hitboxes = []
+        self.ability_icon_hitboxes = []
+        self.ability_user_hitboxes = []
+
         main_hall_rect = pygame.Rect(area.x, area.y, 500, 330)
         kitchen_rect = pygame.Rect(area.x + 520, area.y, 270, 155)
         lounge_rect = pygame.Rect(area.x + 520, area.y + 175, 270, 155)
@@ -263,8 +858,12 @@ class PygameApp:
         pygame.draw.line(self.screen, BORDER, main_exit, kitchen_entry, width=2)
         pygame.draw.line(self.screen, BORDER, main_exit, lounge_entry, width=2)
 
+        if self.dragging_character is not None:
+            self.draw_dragged_character_card()
+
     def draw_room_panel(self, room_name: str, rect: pygame.Rect, columns: int) -> None:
         room = self.game.rooms[room_name]
+        self.room_drop_hitboxes.append((room_name, rect.copy()))
 
         if room.unlocked:
             bg_color = PANEL_DARK
@@ -280,8 +879,36 @@ class PygameApp:
         pygame.draw.rect(self.screen, bg_color, rect, border_radius=10)
         pygame.draw.rect(self.screen, BORDER, rect, width=2, border_radius=10)
 
+        if self.rearrange_mode and self.dragging_move_location is not None:
+            source_room_name, source_index = self.dragging_move_location
+            can_drop_here = self.game.can_move_character_to_room(
+                source_room_name,
+                source_index,
+                room_name,
+            )
+
+            if can_drop_here and rect.collidepoint(pygame.mouse.get_pos()):
+                pygame.draw.rect(
+                    self.screen,
+                    SELECTED_BORDER,
+                    rect,
+                    width=4,
+                    border_radius=10,
+                )
+
         title_rect = pygame.Rect(rect.x + 10, rect.y + 8, rect.width - 20, 24)
         draw_text_centered(self.screen, title, self.small_font, TEXT, title_rect)
+
+        if room.unlocked:
+            bonus_rect = pygame.Rect(rect.x + 10, rect.y + 30, rect.width - 20, 20)
+            bonus_text = self.game.room_bonus_description(room_name)
+            draw_text_centered(
+                self.screen,
+                bonus_text[:46],
+                self.small_font,
+                MUTED_TEXT,
+                bonus_rect,
+            )
 
         if not room.unlocked:
             draw_text_centered(
@@ -295,25 +922,44 @@ class PygameApp:
 
         grid_rect = pygame.Rect(
             rect.x + 10,
-            rect.y + 40,
+            rect.y + 55,
             rect.width - 20,
-            rect.height - 50,
+            rect.height - 65,
         )
 
         self.draw_room_card_grid(room_name, grid_rect, columns)
+        self.draw_room_stations(room_name, rect)
 
     def draw_room_card_grid(self, room_name: str, area: pygame.Rect, columns: int) -> None:
         room = self.game.rooms[room_name]
 
+        normal_occupants = [
+            (actual_index, character)
+            for actual_index, character in enumerate(room.occupants)
+            if character.station_id is None
+        ]
+
+        normal_capacity = self.game.normal_slot_capacity(room_name)
+
+        if normal_capacity <= 0:
+            draw_text_centered(
+                self.screen,
+                "Station-only room",
+                self.small_font,
+                MUTED_TEXT,
+                area,
+            )
+            return
+
         gap = 6
-        rows = max(1, (room.capacity + columns - 1) // columns)
+        rows = max(1, (normal_capacity + columns - 1) // columns)
 
         card_width = (area.width - gap * (columns - 1)) // columns
         card_height = (area.height - gap * (rows - 1)) // rows
 
-        for index in range(room.capacity):
-            row = index // columns
-            col = index % columns
+        for slot_index in range(normal_capacity):
+            row = slot_index // columns
+            col = slot_index % columns
 
             # Snake-like visual fill.
             # Even rows fill left-to-right, odd rows fill right-to-left.
@@ -326,13 +972,37 @@ class PygameApp:
 
             card_rect = pygame.Rect(x, y, card_width, card_height)
 
-            if index < len(room.occupants):
-                character = room.occupants[index]
-                self.draw_room_slot_card(card_rect, character)
-            else:
-                self.draw_room_slot_card(card_rect, None)
+            if slot_index < len(normal_occupants):
+                actual_index, character = normal_occupants[slot_index]
 
-    def draw_room_slot_card(self, rect: pygame.Rect, character) -> None:
+                if self.rearrange_mode or self.ability_mode:
+                    self.room_character_hitboxes.append(
+                        (card_rect.copy(), room_name, actual_index, character)
+                    )
+
+                selected = self.dragging_move_location == (room_name, actual_index)
+
+                self.draw_room_slot_card(
+                    card_rect,
+                    character,
+                    room_name,
+                    selected=selected,
+                )
+            else:
+                self.draw_room_slot_card(
+                    card_rect,
+                    None,
+                    room_name,
+                    selected=False,
+                )
+
+    def draw_room_slot_card(
+        self,
+        rect: pygame.Rect,
+        character,
+        room_name: str,
+        selected: bool = False,
+    ) -> None:
         if character is None:
             pygame.draw.rect(self.screen, CARD_EMPTY, rect, border_radius=6)
             pygame.draw.rect(self.screen, BORDER, rect, width=1, border_radius=6)
@@ -345,6 +1015,18 @@ class PygameApp:
                 rect.inflate(-4, -4),
             )
             return
+            if (
+                self.game.phase == Phase.ROUND
+                and not self.rearrange_mode
+                and not self.ability_mode
+                and self.game.character_has_usable_ability(character)
+            ):
+                self.ability_user_hitboxes.append((rect.copy(), character))
+
+            self.draw_ability_icon(rect, character)
+            self.draw_ability_hover_border(rect, character)
+            return
+        
 
         accent = NEGATIVE_ACCENT if character.negative else SAFE_ACCENT
         trait = "NEG" if character.negative else "SAFE"
@@ -352,7 +1034,16 @@ class PygameApp:
         pygame.draw.rect(self.screen, CARD_BG, rect, border_radius=6)
         pygame.draw.rect(self.screen, accent, rect, width=2, border_radius=6)
 
-        name_rect = pygame.Rect(rect.x + 4, rect.y + 4, rect.width - 8, 22)
+        if selected:
+            pygame.draw.rect(
+                self.screen,
+                SELECTED_BORDER,
+                rect,
+                width=4,
+                border_radius=6,
+            )
+
+        name_rect = pygame.Rect(rect.x + 4, rect.y + 4, rect.width - 8, 20)
         draw_text_centered(
             self.screen,
             character.name[:14],
@@ -361,10 +1052,30 @@ class PygameApp:
             name_rect,
         )
 
-        reward_rect = pygame.Rect(rect.x + 4, rect.y + 28, rect.width - 8, 20)
+        class_rect = pygame.Rect(rect.x + 4, rect.y + 25, rect.width - 8, 18)
         draw_text_centered(
             self.screen,
-            f"+{character.points} / ${character.money}",
+            character.character_class[:12],
+            self.small_font,
+            MUTED_TEXT,
+            class_rect,
+        )
+
+        points, money = self.game.effective_character_rewards(character, room_name)
+
+        has_room_bonus = self.game.character_gets_room_bonus(character, room_name)
+        has_station_bonus = self.game.character_gets_station_bonus(character, room_name)
+
+        bonus_marker = ""
+        if has_room_bonus:
+            bonus_marker += "*"
+        if has_station_bonus:
+            bonus_marker += "S"
+
+        reward_rect = pygame.Rect(rect.x + 4, rect.y + 43, rect.width - 8, 18)
+        draw_text_centered(
+            self.screen,
+            f"+{points} / ${money}{bonus_marker}",
             self.small_font,
             TEXT,
             reward_rect,
@@ -378,7 +1089,96 @@ class PygameApp:
             accent,
             trait_rect,
         )
+        if (
+            self.game.phase == Phase.ROUND
+            and not self.rearrange_mode
+            and not self.ability_mode
+            and self.game.character_has_usable_ability(character)
+        ):
+            self.ability_user_hitboxes.append((rect.copy(), character))
 
+        self.draw_ability_icon(rect, character)
+        self.draw_ability_hover_border(rect, character)
+
+    def draw_ability_hover_border(self, rect: pygame.Rect, character) -> None:
+        if character is None:
+            return
+
+        if self.game.phase != Phase.ROUND:
+            return
+
+        if self.rearrange_mode:
+            return
+
+        mouse_over = rect.collidepoint(pygame.mouse.get_pos())
+
+        selected_user = (
+            self.ability_mode
+            and self.selected_ability_user_uid == character.uid
+        )
+
+        source_hover = (
+            not self.ability_mode
+            and mouse_over
+            and self.game.character_has_usable_ability(character)
+        )
+
+        target_hover = (
+            self.ability_mode
+            and mouse_over
+            and character.uid != self.selected_ability_user_uid
+        )
+
+        if selected_user:
+            pygame.draw.rect(self.screen, SELECTED_BORDER, rect, width=4, border_radius=6)
+        elif source_hover or target_hover:
+            pygame.draw.rect(self.screen, SELECTED_BORDER, rect, width=3, border_radius=6)
+
+    
+    def draw_dragged_character_card(self) -> None:
+        if self.dragging_character is None:
+            return
+
+        mouse_x, mouse_y = self.drag_mouse_pos
+
+        rect = pygame.Rect(mouse_x - 90, mouse_y - 36, 180, 72)
+        character = self.dragging_character
+
+        accent = NEGATIVE_ACCENT if character.negative else SAFE_ACCENT
+        trait = "NEG" if character.negative else "SAFE"
+
+        pygame.draw.rect(self.screen, CARD_BG, rect, border_radius=8)
+        pygame.draw.rect(self.screen, SELECTED_BORDER, rect, width=4, border_radius=8)
+
+        name_rect = pygame.Rect(rect.x + 8, rect.y + 6, rect.width - 16, 20)
+        draw_text_centered(
+            self.screen,
+            character.name[:18],
+            self.small_font,
+            TEXT,
+            name_rect,
+        )
+
+        class_rect = pygame.Rect(rect.x + 8, rect.y + 27, rect.width - 16, 18)
+        draw_text_centered(
+            self.screen,
+            character.character_class[:18],
+            self.small_font,
+            MUTED_TEXT,
+            class_rect,
+        )
+
+        trait_rect = pygame.Rect(rect.x + 8, rect.y + 49, rect.width - 16, 18)
+        draw_text_centered(
+            self.screen,
+            trait,
+            self.small_font,
+            accent,
+            trait_rect,
+        )
+
+    
+    
     def draw_character_cards(self, area: pygame.Rect) -> None:
         columns = 5
         card_gap = 14
@@ -465,20 +1265,34 @@ class PygameApp:
             portrait_rect,
         )
 
+        class_rect = pygame.Rect(
+            card_rect.x + 8,
+            card_rect.y + 88,
+            card_rect.width - 16,
+            18,
+        )
+        draw_text_centered(
+            self.screen,
+            character.character_class,
+            self.small_font,
+            MUTED_TEXT,
+            class_rect,
+        )
+
         reward_rect = pygame.Rect(
             card_rect.x + 8,
-            card_rect.y + 91,
+            card_rect.y + 106,
             card_rect.width - 16,
-            22,
+            18,
         )
         reward_text = f"+{character.points} pts   +${character.money}"
         draw_text_centered(self.screen, reward_text, self.small_font, TEXT, reward_rect)
 
         trait_rect = pygame.Rect(
             card_rect.x + 8,
-            card_rect.y + 113,
+            card_rect.y + 123,
             card_rect.width - 16,
-            22,
+            18,
         )
         draw_text_centered(self.screen, trait, self.small_font, accent, trait_rect)
 
@@ -527,7 +1341,7 @@ class PygameApp:
         columns = 3
         gap = 14
         card_width = (area.width - gap * (columns - 1)) // columns
-        card_height = 165
+        card_height = 175
 
         mouse_pos = pygame.mouse.get_pos()
 
@@ -621,7 +1435,11 @@ class PygameApp:
         reward_text = f"+{character.points} pts   +${character.money}"
         draw_text_centered(self.screen, reward_text, self.small_font, TEXT, reward_rect)
 
-        owned_rect = pygame.Rect(rect.x + 10, rect.y + 119, rect.width - 20, 20)
+        class_rect = pygame.Rect(rect.x + 10, rect.y + 116, rect.width - 20, 18)
+        class_text = f"{character.character_class} | {character.ability_name}"
+        draw_text_centered(self.screen, class_text, self.small_font, MUTED_TEXT, class_rect)
+
+        owned_rect = pygame.Rect(rect.x + 10, rect.y + 134, rect.width - 20, 18)
         owned_text = f"Owned {owned}/{character.max_owned}   Cost {character.cost} pts"
         draw_text_centered(self.screen, owned_text, self.small_font, MUTED_TEXT, owned_rect)
 
@@ -634,7 +1452,7 @@ class PygameApp:
         else:
             status = f"{trait} - NEED POINTS"
 
-        status_rect = pygame.Rect(rect.x + 10, rect.y + 140, rect.width - 20, 20)
+        status_rect = pygame.Rect(rect.x + 10, rect.y + 151, rect.width - 20, 18)
         status_color = accent if can_buy else MUTED_TEXT
         draw_text_centered(self.screen, status, self.small_font, status_color, status_rect)
 
@@ -646,6 +1464,7 @@ class PygameApp:
             character = self.game.shop_options[index]
             owned = self.game.shop_purchase_counts[character.name]
             trait = "NEGATIVE" if character.negative else "SAFE"
+            archetypes = ", ".join(character.archetypes) if character.archetypes else "None"
 
             pool_count = self.game.pool_counts(self.game.owned_pool).get(character.name, 0)
 
@@ -658,6 +1477,13 @@ class PygameApp:
                 f"+${character.money}\n\n"
                 f"Trait:\n"
                 f"{trait}\n\n"
+                f"Class:\n"
+                f"{character.character_class}\n\n"
+                f"Archetypes:\n"
+                f"{archetypes}\n\n"
+                f"Ability:\n"
+                f"{character.ability_name}\n"
+                f"{character.ability_description}\n\n"
                 f"Purchased:\n"
                 f"{owned} / {character.max_owned}\n\n"
                 f"Copies in owned pool:\n"
@@ -781,6 +1607,55 @@ class PygameApp:
             line_spacing=4,
         )
 
+
+    def ability_icon_label(self, character) -> str:
+        labels = {
+            "Boot": "B",
+            "Pacify": "P",
+            "Copy": "C",
+            "Study": "S",
+        }
+
+        ability_name = self.game.ability_name_for_character(character)
+        return labels.get(ability_name, "?")
+
+
+    def draw_ability_icon(self, card_rect: pygame.Rect, character) -> None:
+        if character is None:
+            return
+
+        if self.game.phase != Phase.ROUND:
+            return
+
+        if not self.game.character_has_usable_ability(character):
+            return
+
+        icon_rect = pygame.Rect(card_rect.right - 25, card_rect.y + 4, 21, 21)
+
+        selected = (
+            self.ability_mode
+            and self.selected_ability_user_uid == character.uid
+        )
+
+        bg_color = SELECTED_BORDER if selected else BUTTON
+        border_color = TEXT if selected else BORDER
+
+        pygame.draw.rect(self.screen, bg_color, icon_rect, border_radius=5)
+        pygame.draw.rect(self.screen, border_color, icon_rect, width=2, border_radius=5)
+
+        draw_text_centered(
+            self.screen,
+            self.ability_icon_label(character),
+            self.small_font,
+            TEXT,
+            icon_rect,
+        )
+
+        if not self.rearrange_mode:
+            self.ability_icon_hitboxes.append((icon_rect.copy(), character))
+
+
+
     def add_button(
         self,
         rect: pygame.Rect,
@@ -800,6 +1675,232 @@ class PygameApp:
     ) -> None:
         button = Button(rect=rect, text="", action=action, enabled=enabled)
         self.buttons.append(button)
+
+
+    def draw_station_hover_tooltip(self) -> None:
+        if not self.rearrange_mode:
+            return
+
+        mouse_pos = pygame.mouse.get_pos()
+        station_id = self.find_station_drop_target_at_pos(mouse_pos)
+
+        if station_id is None:
+            return
+
+        station = self.game.stations.get(station_id)
+
+        if station is None:
+            return
+
+        occupant = self.game.station_occupant(station_id)
+
+        requirements = ", ".join(station.required_archetypes)
+        if not requirements:
+            requirements = "Any"
+
+        if occupant is None:
+            occupied_text = "Empty"
+        else:
+            occupied_text = f"Occupied by: {occupant.name}"
+
+        bonus_parts = []
+
+        if station.point_bonus_percent > 0:
+            bonus_parts.append(f"+{station.point_bonus_percent}% points")
+
+        if station.money_bonus_percent > 0:
+            bonus_parts.append(f"+{station.money_bonus_percent}% money")
+
+        if bonus_parts:
+            bonus_text = ", ".join(bonus_parts)
+        else:
+            bonus_text = "No bonus"
+
+        tooltip_text = (
+            f"{station.label}\n"
+            f"Room: {station.room_name}\n"
+            f"Requires: {requirements}\n"
+            f"Bonus: {bonus_text}\n"
+            f"{occupied_text}"
+        )
+
+        mouse_x, mouse_y = mouse_pos
+
+        tooltip_rect = pygame.Rect(
+            min(mouse_x + 18, SCREEN_WIDTH - 340),
+            min(mouse_y + 18, SCREEN_HEIGHT - 145),
+            320,
+            125,
+        )
+
+        draw_panel(self.screen, tooltip_rect)
+
+        draw_wrapped_text(
+            self.screen,
+            tooltip_text,
+            self.small_font,
+            TEXT,
+            tooltip_rect.inflate(-14, -12),
+            line_spacing=3,
+        )
+
+    def station_rects_for_room(
+        self,
+        room_name: str,
+        room_rect: pygame.Rect,
+    ) -> list[tuple[str, pygame.Rect]]:
+        layouts = {
+            "Main Hall": [
+                ("main_hall_greeter_1", 24, 250, 96, 62),
+                ("main_hall_arcane_1", 380, 250, 96, 62),
+            ],
+            "Kitchen": [
+                ("kitchen_counter_1", 154, 84, 96, 56),
+            ],
+            "Lounge": [
+                ("lounge_stage_1", 154, 84, 96, 56),
+            ],
+        }
+
+        results: list[tuple[str, pygame.Rect]] = []
+
+        for station_id, rel_x, rel_y, width, height in layouts.get(room_name, []):
+            rect = pygame.Rect(
+                room_rect.x + rel_x,
+                room_rect.y + rel_y,
+                width,
+                height,
+            )
+            results.append((station_id, rect))
+
+        return results
+
+    def draw_room_stations(self, room_name: str, room_rect: pygame.Rect) -> None:
+        room = self.game.rooms[room_name]
+
+        if not room.unlocked:
+            return
+
+        for station_id, station_rect in self.station_rects_for_room(room_name, room_rect):
+            station = self.game.stations.get(station_id)
+
+            if station is None:
+                continue
+
+            occupant = self.game.station_occupant(station_id)
+
+            can_drop_here = False
+
+            if self.rearrange_mode:
+                self.station_drop_hitboxes.append((station_id, station_rect.copy()))
+
+                if self.dragging_move_location is not None:
+                    source_room_name, source_index = self.dragging_move_location
+                    can_drop_here = self.game.can_move_character_to_station(
+                        source_room_name,
+                        source_index,
+                        station_id,
+                    )
+
+            if occupant is not None:
+                occupant_index = self.game.character_index_in_room_by_uid(
+                    room_name,
+                    occupant.uid,
+                )
+
+                if (self.rearrange_mode or self.ability_mode) and occupant_index is not None:
+                    self.station_character_hitboxes.append(
+                        (station_rect.copy(), room_name, occupant_index, occupant)
+                    )
+
+                selected = False
+
+                if occupant_index is not None:
+                    selected = self.dragging_move_location == (room_name, occupant_index)
+
+                self.draw_room_slot_card(
+                    station_rect,
+                    occupant,
+                    room_name,
+                    selected=selected,
+                )
+
+                label_rect = pygame.Rect(
+                    station_rect.x,
+                    station_rect.bottom - 16,
+                    station_rect.width,
+                    14,
+                )
+                draw_text_centered(
+                    self.screen,
+                    station.label[:12],
+                    self.small_font,
+                    TEXT,
+                    label_rect,
+                )
+
+                continue
+
+            if can_drop_here:
+                color = STATION_VALID
+                border_color = SELECTED_BORDER
+                border_width = 4
+            elif self.dragging_move_location is not None:
+                color = STATION_INVALID
+                border_color = BORDER
+                border_width = 2
+            else:
+                color = STATION_EMPTY
+                border_color = BORDER
+                border_width = 2
+
+            pygame.draw.rect(self.screen, color, station_rect, border_radius=6)
+            pygame.draw.rect(
+                self.screen,
+                border_color,
+                station_rect,
+                width=border_width,
+                border_radius=6,
+            )
+
+            draw_text_centered(
+                self.screen,
+                station.label[:12],
+                self.small_font,
+                TEXT,
+                pygame.Rect(
+                    station_rect.x + 4,
+                    station_rect.y + 4,
+                    station_rect.width - 8,
+                    18,
+                ),
+            )
+
+            required_text = "/".join(station.required_archetypes[:2])
+
+            bonus_parts = []
+
+            if station.point_bonus_percent > 0:
+                bonus_parts.append(f"+{station.point_bonus_percent}% pts")
+
+            if station.money_bonus_percent > 0:
+                bonus_parts.append(f"+{station.money_bonus_percent}% $")
+
+            bonus_text = " ".join(bonus_parts)
+
+
+            draw_text_centered(
+                self.screen,
+                required_text[:14],
+                self.small_font,
+                TEXT,
+                pygame.Rect(
+                    station_rect.x + 4,
+                    station_rect.y + 28,
+                    station_rect.width - 8,
+                    18,
+                ),
+            )
 
 
 def draw_panel(surface: pygame.Surface, rect: pygame.Rect) -> None:

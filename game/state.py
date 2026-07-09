@@ -3,12 +3,17 @@ from random import Random
 from typing import Optional
 
 from game.catalog import SHOP_CATALOG, STARTING_POOL_PLAN
-from game.models import CharacterDef, Phase, RoomState
+from game.models import CharacterDef, CharacterInstance, Phase, RoomState, StationState
 
 
 class GameState:
     TOTAL_ROUNDS = 10
     NEGATIVE_LIMIT = 3
+    MOVE_DRAW_INTERVAL = 5
+    MOVE_TOKENS_PER_OPPORTUNITY = 2
+
+    # List of character ability names that have been implemented/tested and can be used in the game
+    IMPLEMENTED_ACTIVE_ABILITIES = {"Boot"}
 
     SHOP_OPTION_COUNT = 6
 
@@ -25,18 +30,88 @@ class GameState:
 
     ROOM_ORDER = ["Main Hall", "Kitchen", "Lounge"]
 
+    ROOM_BONUSES = {
+        "Main Hall": {
+            "description": "Neutral room. No bonus.",
+            "point_archetypes": (),
+            "point_bonus_percent": 0,
+            "money_archetypes": (),
+            "money_bonus_percent": 0,
+        },
+        "Kitchen": {
+            "description": "Food, Helpful, and Greedy characters earn +25% money.",
+            "point_archetypes": (),
+            "point_bonus_percent": 0,
+            "money_archetypes": ("Food", "Helpful", "Greedy"),
+            "money_bonus_percent": 25,
+        },
+        "Lounge": {
+            "description": "Social, Artistic, and Friendly characters earn +20% points.",
+            "point_archetypes": ("Social", "Artistic", "Friendly"),
+            "point_bonus_percent": 20,
+            "money_archetypes": (),
+            "money_bonus_percent": 0,
+        },
+    }
+
+    STATION_PLAN = {
+        "main_hall_greeter_1": {
+            "room_name": "Main Hall",
+            "label": "Greeter",
+            "required_archetypes": ("Social", "Friendly", "Helpful"),
+            "point_bonus_percent": 10,
+            "money_bonus_percent": 0,
+            "bonus_description": "Stationed Social, Friendly, or Helpful characters earn +10% points.",
+        },
+        "main_hall_arcane_1": {
+            "room_name": "Main Hall",
+            "label": "Arcane Spot",
+            "required_archetypes": ("Magical", "Spooky", "Curious"),
+            "point_bonus_percent": 0,
+            "money_bonus_percent": 10,
+            "bonus_description": "Stationed Magical, Spooky, or Curious characters earn +10% money.",
+        },
+        "kitchen_counter_1": {
+            "room_name": "Kitchen",
+            "label": "Counter",
+            "required_archetypes": ("Food", "Helpful", "Greedy"),
+            "point_bonus_percent": 0,
+            "money_bonus_percent": 15,
+            "bonus_description": "Stationed Food, Helpful, or Greedy characters earn +15% money.",
+        },
+        "lounge_stage_1": {
+            "room_name": "Lounge",
+            "label": "Stage",
+            "required_archetypes": ("Social", "Artistic", "Friendly"),
+            "point_bonus_percent": 15,
+            "money_bonus_percent": 0,
+            "bonus_description": "Stationed Social, Artistic, or Friendly characters earn +15% points.",
+        },
+    }
+
+
+
+
     def __init__(self, seed: Optional[int] = None) -> None:
         self.rng = Random(seed)
         self.start_new_game()
 
     @property
-    def characters_in_space(self) -> list[CharacterDef]:
+    def characters_in_space(self) -> list[CharacterInstance]:
         """Compatibility helper for UI code.
 
         The game no longer has one shared space, but some UI code still wants
         a single list of all characters currently in the manor.
         """
         return self.all_room_occupants()
+    
+    def create_character_instance(self, character_def: CharacterDef) -> CharacterInstance:
+        instance = CharacterInstance(
+            uid=self.next_character_uid,
+            definition=character_def,
+        )
+        self.next_character_uid += 1
+        return instance
 
     def start_new_game(self) -> None:
         self.current_round = 1
@@ -45,6 +120,7 @@ class GameState:
         self.spendable_points = 0
         self.money = 0
         self.capacity_upgrades_purchased = 0
+        self.next_character_uid = 1
 
         self.bust_count = 0
         self.room_clearout_count = 0
@@ -63,6 +139,7 @@ class GameState:
                 self.owned_pool.append(character)
 
         self.setup_rooms()
+        self.setup_stations()
 
         self.shop_options = self.rng.sample(
             SHOP_CATALOG,
@@ -79,19 +156,23 @@ class GameState:
         if not expelled_characters:
             return f"{room.name} reached the danger limit, but no one was there to expel."
 
-        lost_points = sum(character.points for character in expelled_characters)
-        lost_money = sum(character.money for character in expelled_characters)
+        lost_points = 0
+        lost_money = 0
+
+        for character in expelled_characters:
+            points, money = self.effective_character_rewards(character, room_name)
+            lost_points += points
+            lost_money += money
 
         expelled_count = len(expelled_characters)
         expelled_names = ", ".join(character.name for character in expelled_characters)
 
+        for character in expelled_characters:
+            self.release_station_for_character(character)
+
         room.clear()
 
-        # Since expelled characters are no longer in the manor,
-        # their temporary rewards should no longer be bankable.
-        self.round_points = max(0, self.round_points - lost_points)
-        self.round_money = max(0, self.round_money - lost_money)
-
+        self.update_round_rewards_from_rooms()
         self.negative_count = self.max_room_negative_count()
         self.room_clearout_count += 1
 
@@ -102,6 +183,618 @@ class GameState:
             f"Expelled: {expelled_names}"
         )
 
+    def record_successful_draw_for_move_opportunity(self) -> str:
+        self.draws_this_round += 1
+
+        # If the player already has a rearrange opportunity waiting,
+        # do not build toward another one yet.
+        if self.move_opportunity_available:
+            return ""
+
+        self.draws_since_move_opportunity += 1
+
+        if self.draws_since_move_opportunity >= self.MOVE_DRAW_INTERVAL:
+            self.draws_since_move_opportunity = 0
+            self.move_opportunity_available = True
+            self.moves_remaining = self.MOVE_TOKENS_PER_OPPORTUNITY
+
+            return (
+                f"\nRearrange opportunity available! "
+                f"You may move up to {self.moves_remaining} characters."
+            )
+
+        return ""
+
+    def draws_until_move_opportunity(self) -> int:
+        if self.move_opportunity_available:
+            return 0
+
+        return max(
+            0,
+            self.MOVE_DRAW_INTERVAL - self.draws_since_move_opportunity,
+        )
+
+    def movable_character_locations(self) -> list[tuple[str, int, CharacterInstance]]:
+        locations: list[tuple[str, int, CharacterInstance]] = []
+
+        for room_name in self.ROOM_ORDER:
+            room = self.rooms[room_name]
+
+            if not room.unlocked:
+                continue
+
+            for index, character in enumerate(room.occupants):
+                locations.append((room_name, index, character))
+
+        return locations
+    
+    def can_move_character_to_station(
+        self,
+        source_room_name: str,
+        source_index: int,
+        station_id: str,
+    ) -> bool:
+        if self.phase != Phase.ROUND:
+            return False
+
+        if not self.move_opportunity_available or self.moves_remaining <= 0:
+            return False
+
+        if station_id not in self.stations:
+            return False
+
+        if source_room_name not in self.rooms:
+            return False
+
+        station = self.stations[station_id]
+
+        if station.room_name not in self.rooms:
+            return False
+
+        source_room = self.rooms[source_room_name]
+        destination_room = self.rooms[station.room_name]
+
+        if not source_room.unlocked or not destination_room.unlocked:
+            return False
+
+        if source_index < 0 or source_index >= len(source_room.occupants):
+            return False
+
+        character = source_room.occupants[source_index]
+
+        if character.station_id == station_id:
+            return False
+
+        if station.occupied_uid is not None and station.occupied_uid != character.uid:
+            return False
+
+        if not self.character_can_use_station(character, station):
+            return False
+
+        # Moving within the same room does not need extra capacity.
+        # Moving from another room into this station still counts as entering that room.
+        if source_room_name != station.room_name and not destination_room.has_space():
+            return False
+
+        return True
+    
+
+    def character_has_usable_ability(self, character) -> bool:
+        if character is None:
+            return False
+
+        ability_name = self.ability_name_for_character(character)
+
+        return (
+            ability_name in self.IMPLEMENTED_ACTIVE_ABILITIES
+            and not getattr(character, "ability_used", False)
+        )
+    
+    def can_use_boot_ability(self, user_uid: int, target_uid: int) -> bool:
+        if self.phase != Phase.ROUND:
+            return False
+
+        if user_uid == target_uid:
+            return False
+
+        user = self.character_by_uid(user_uid)
+        target = self.character_by_uid(target_uid)
+
+        if user is None or target is None:
+            return False
+
+        if self.ability_name_for_character(user) != "Boot":
+            return False
+
+        if user.ability_used:
+            return False
+
+        return True
+
+
+    def use_boot_ability(self, user_uid: int, target_uid: int) -> str:
+        if not self.can_use_boot_ability(user_uid, target_uid):
+            return "Boot cannot be used on that target."
+
+        user = self.character_by_uid(user_uid)
+        removed = self.remove_character_from_manor_by_uid(target_uid)
+
+        if user is None or removed is None:
+            return "Boot failed because the character could not be found."
+
+        target_room_name, target = removed
+
+        user.ability_used = True
+
+        self.update_round_rewards_from_rooms()
+        self.negative_count = self.max_room_negative_count()
+
+        return (
+            f"{user.name} used Boot on {target.name} in {target_room_name}.\n"
+            f"{target.name} was kicked out of the manor and will not return to the draw pool."
+        )
+
+
+    def use_active_ability(self, user_uid: int, target_uid: int) -> str:
+        user = self.character_by_uid(user_uid)
+
+        if user is None:
+            return "That ability user is no longer in the manor."
+
+        ability_name = self.ability_name_for_character(user)
+
+        if ability_name == "Boot":
+            return self.use_boot_ability(user_uid, target_uid)
+
+        return f"{ability_name} has not been implemented yet."
+
+
+    def has_usable_abilities(self) -> bool:
+        for room_name in self.ROOM_ORDER:
+            room = self.rooms[room_name]
+
+            if not room.unlocked:
+                continue
+
+            for character in room.occupants:
+                if self.character_has_usable_ability(character):
+                    return True
+
+        return False
+
+
+    def character_location_by_uid(
+        self,
+        uid: int,
+    ) -> tuple[str, int, CharacterInstance] | None:
+        for room_name in self.ROOM_ORDER:
+            room = self.rooms[room_name]
+
+            if not room.unlocked:
+                continue
+
+            for index, character in enumerate(room.occupants):
+                if character.uid == uid:
+                    return room_name, index, character
+
+        return None
+
+
+    def can_move_character_to_room(
+        self,
+        source_room_name: str,
+        source_index: int,
+        destination_room_name: str,
+    ) -> bool:
+        if self.phase != Phase.ROUND:
+            return False
+
+        if not self.move_opportunity_available or self.moves_remaining <= 0:
+            return False
+
+        if source_room_name == destination_room_name:
+            source_room = self.rooms[source_room_name]
+
+            if source_index < 0 or source_index >= len(source_room.occupants):
+                return False
+
+            character = source_room.occupants[source_index]
+
+            # Allow dropping a stationed character back onto its own room
+            # to free it from the station.
+            if character.station_id is None:
+                return False
+            
+            # You can only pull someone out of a station into the same room
+            # if the room has a normal slot available.
+            if not self.room_has_normal_space(source_room_name):
+                return False
+
+        if source_room_name not in self.rooms or destination_room_name not in self.rooms:
+            return False
+
+        source_room = self.rooms[source_room_name]
+        destination_room = self.rooms[destination_room_name]
+
+        if not source_room.unlocked or not destination_room.unlocked:
+            return False
+
+        if source_index < 0 or source_index >= len(source_room.occupants):
+            return False
+
+        # If moving within the same room, no extra capacity is needed.
+        if source_room_name != destination_room_name and not self.room_has_normal_space(destination_room_name):
+            return False
+
+        return True
+    
+    def move_character_to_station(
+        self,
+        source_room_name: str,
+        source_index: int,
+        station_id: str,
+    ) -> str:
+        if not self.can_move_character_to_station(
+            source_room_name,
+            source_index,
+            station_id,
+        ):
+            return "That character cannot use that station."
+
+        station = self.stations[station_id]
+        source_room = self.rooms[source_room_name]
+        destination_room = self.rooms[station.room_name]
+
+        character = source_room.occupants[source_index]
+
+        # If the character is moving to a station in another room,
+        # remove them from the old room and append them to the station's room.
+        if source_room_name != station.room_name:
+            character = source_room.occupants.pop(source_index)
+            destination_room.occupants.append(character)
+
+        # Clear any old station assignment before assigning the new one.
+        self.release_station_for_character(character)
+
+        character.station_id = station.station_id
+        station.occupied_uid = character.uid
+
+        self.moves_remaining -= 1
+
+        if self.moves_remaining <= 0:
+            self.move_opportunity_available = False
+            self.moves_remaining = 0
+
+        self.update_round_rewards_from_rooms()
+        self.negative_count = self.max_room_negative_count()
+
+        message = (
+            f"Stationed {character.name} at {station.label} "
+            f"in {destination_room.name}."
+        )
+
+        danger_room = self.room_at_negative_limit()
+        if danger_room is not None:
+            message += "\n" + self.expel_room(danger_room)
+
+        if self.move_opportunity_available:
+            message += f"\nMoves remaining: {self.moves_remaining}."
+        else:
+            message += "\nRearrange opportunity finished."
+
+        return message
+
+    def move_character_to_room(
+        self,
+        source_room_name: str,
+        source_index: int,
+        destination_room_name: str,
+    ) -> str:
+        if not self.can_move_character_to_room(
+            source_room_name,
+            source_index,
+            destination_room_name,
+        ):
+            return "That move is not allowed."
+
+        source_room = self.rooms[source_room_name]
+        destination_room = self.rooms[destination_room_name]
+
+        character = source_room.occupants[source_index]
+        was_stationed = character.station_id is not None
+
+        self.release_station_for_character(character)
+
+        if source_room_name != destination_room_name:
+            character = source_room.occupants.pop(source_index)
+
+            # Manual moves fill the next open slot in the destination room.
+            destination_room.occupants.append(character)
+
+            message = (
+                f"Moved {character.name} from "
+                f"{source_room.name} to {destination_room.name}."
+            )
+        else:
+            message = f"Moved {character.name} out of their station in {source_room.name}."
+
+            if not was_stationed:
+                message = "That move is not allowed."
+                return message
+
+        self.moves_remaining -= 1
+
+        if self.moves_remaining <= 0:
+            self.move_opportunity_available = False
+            self.moves_remaining = 0
+
+        self.update_round_rewards_from_rooms()
+        self.negative_count = self.max_room_negative_count()
+
+        danger_room = self.room_at_negative_limit()
+        if danger_room is not None:
+            message += "\n" + self.expel_room(danger_room)
+
+        if self.move_opportunity_available:
+            message += f"\nMoves remaining: {self.moves_remaining}."
+        else:
+            message += "\nRearrange opportunity finished."
+
+        return message
+
+    def skip_move_opportunity(self) -> str:
+        if not self.move_opportunity_available:
+            return "No rearrange opportunity is currently available."
+
+        self.move_opportunity_available = False
+        self.moves_remaining = 0
+
+        return "Rearrange opportunity skipped."
+    
+    
+    def character_matches_any_archetype(
+        self,
+        character: CharacterDef | CharacterInstance,
+        archetypes: tuple[str, ...],
+    ) -> bool:
+        return any(archetype in character.archetypes for archetype in archetypes)
+    
+
+    def character_gets_station_bonus(self, character, room_name: str) -> bool:
+        station_id = getattr(character, "station_id", None)
+
+        if station_id is None:
+            return False
+
+        station = self.stations.get(station_id)
+
+        if station is None:
+            return False
+
+        if station.room_name != room_name:
+            return False
+
+        if not self.character_can_use_station(character, station):
+            return False
+
+        return station.point_bonus_percent > 0 or station.money_bonus_percent > 0
+
+
+    def station_bonus_description(self, station_id: str) -> str:
+        station = self.stations.get(station_id)
+
+        if station is None:
+            return "Unknown station."
+
+        return station.bonus_description
+    
+    def station_ids_for_room(self, room_name: str) -> list[str]:
+        return [
+            station_id
+            for station_id, station in self.stations.items()
+            if station.room_name == room_name
+        ]
+
+
+    def station_count_for_room(self, room_name: str) -> int:
+        return len(self.station_ids_for_room(room_name))
+
+
+    def normal_slot_capacity(self, room_name: str) -> int:
+        room = self.rooms[room_name]
+        return max(0, room.capacity - self.station_count_for_room(room_name))
+
+
+    def normal_occupants_in_room(self, room_name: str) -> list[CharacterInstance]:
+        room = self.rooms[room_name]
+
+        return [
+            character
+            for character in room.occupants
+            if character.station_id is None
+        ]
+
+
+    def normal_occupant_count(self, room_name: str) -> int:
+        return len(self.normal_occupants_in_room(room_name))
+
+
+    def room_has_normal_space(self, room_name: str) -> bool:
+        return self.normal_occupant_count(room_name) < self.normal_slot_capacity(room_name)
+
+    def effective_character_rewards(
+        self,
+        character,
+        room_name: str,
+    ) -> tuple[int, int]:
+        base_points = character.points
+        base_money = character.money
+
+        points = base_points
+        money = base_money
+
+        # First apply room bonus.
+        room_bonus = self.ROOM_BONUSES.get(room_name)
+
+        if room_bonus is not None:
+            point_archetypes = tuple(room_bonus["point_archetypes"])
+            money_archetypes = tuple(room_bonus["money_archetypes"])
+
+            if self.character_matches_any_archetype(character, point_archetypes):
+                percent = int(room_bonus["point_bonus_percent"])
+                points = round(points * (1 + percent / 100))
+
+            if self.character_matches_any_archetype(character, money_archetypes):
+                percent = int(room_bonus["money_bonus_percent"])
+                money = round(money * (1 + percent / 100))
+
+        # Then apply station bonus, if the character is stationed.
+        station_id = getattr(character, "station_id", None)
+
+        if station_id is not None:
+            station = self.stations.get(station_id)
+
+            if (
+                station is not None
+                and station.room_name == room_name
+                and self.character_can_use_station(character, station)
+            ):
+                if station.point_bonus_percent > 0:
+                    points = round(points * (1 + station.point_bonus_percent / 100))
+
+                if station.money_bonus_percent > 0:
+                    money = round(money * (1 + station.money_bonus_percent / 100))
+
+        return points, money
+    
+    def first_available_station_for_character(
+        self,
+        room_name: str,
+        character: CharacterInstance,
+    ) -> StationState | None:
+        for station_id in self.station_ids_for_room(room_name):
+            station = self.stations[station_id]
+
+            if station.occupied_uid is not None:
+                continue
+
+            if self.character_can_use_station(character, station):
+                return station
+
+        return None
+
+
+    def auto_station_character_if_possible(
+        self,
+        room_name: str,
+        character: CharacterInstance,
+    ) -> bool:
+        if character.station_id is not None:
+            return False
+
+        station = self.first_available_station_for_character(room_name, character)
+
+        if station is None:
+            return False
+
+        character.station_id = station.station_id
+        station.occupied_uid = character.uid
+
+        return True
+
+
+    def character_can_fit_in_room(
+        self,
+        room_name: str,
+        character: CharacterInstance,
+    ) -> bool:
+        if room_name not in self.rooms:
+            return False
+
+        room = self.rooms[room_name]
+
+        if not room.unlocked:
+            return False
+
+        # A character can fit if there is a normal room slot available.
+        if self.room_has_normal_space(room_name):
+            return True
+
+        # Or if there is an empty station that this character can use.
+        station = self.first_available_station_for_character(room_name, character)
+        return station is not None
+
+    def character_gets_room_bonus(self, character: CharacterDef | CharacterInstance, room_name: str) -> bool:
+        bonus = self.ROOM_BONUSES.get(room_name)
+
+        if bonus is None:
+            return False
+
+        point_archetypes = tuple(bonus["point_archetypes"])
+        money_archetypes = tuple(bonus["money_archetypes"])
+
+        return (
+            self.character_matches_any_archetype(character, point_archetypes)
+            or self.character_matches_any_archetype(character, money_archetypes)
+        )
+
+    def calculate_current_round_rewards(self) -> tuple[int, int]:
+        total_points = 0
+        total_money = 0
+
+        for room_name in self.ROOM_ORDER:
+            room = self.rooms[room_name]
+
+            if not room.unlocked:
+                continue
+
+            for character in room.occupants:
+                points, money = self.effective_character_rewards(character, room_name)
+                total_points += points
+                total_money += money
+
+        return total_points, total_money
+    
+    def pop_exit_character_from_room(self, room_name: str) -> CharacterInstance | None:
+        room = self.rooms[room_name]
+
+        # Prefer pushing out a normal, non-stationed character from the exit side.
+        for index in range(len(room.occupants) - 1, -1, -1):
+            character = room.occupants[index]
+
+            if character.station_id is None:
+                return room.occupants.pop(index)
+
+        # Safety fallback: if everyone is stationed, push the last character.
+        if room.occupants:
+            character = room.occupants.pop()
+            self.release_station_for_character(character)
+            return character
+
+        return None
+
+    def room_needs_overflow(self, room_name: str) -> bool:
+        room = self.rooms[room_name]
+
+        if len(room.occupants) > room.capacity:
+            return True
+
+        if self.normal_occupant_count(room_name) > self.normal_slot_capacity(room_name):
+            return True
+
+        return False
+
+
+    def update_round_rewards_from_rooms(self) -> None:
+        self.round_points, self.round_money = self.calculate_current_round_rewards()
+
+    def room_bonus_description(self, room_name: str) -> str:
+        bonus = self.ROOM_BONUSES.get(room_name)
+
+        if bonus is None:
+            return "No room bonus."
+
+        return str(bonus["description"])
 
     def room_negative_count(self, room_name: str) -> int:
         room = self.rooms[room_name]
@@ -129,6 +822,89 @@ class GameState:
 
             if self.room_negative_count(room_name) >= self.NEGATIVE_LIMIT:
                 return room_name
+
+        return None
+    
+    def setup_stations(self) -> None:
+        self.stations: dict[str, StationState] = {}
+
+        for station_id, data in self.STATION_PLAN.items():
+            self.stations[station_id] = StationState(
+                station_id=station_id,
+                room_name=str(data["room_name"]),
+                label=str(data["label"]),
+                required_archetypes=tuple(data["required_archetypes"]),
+                point_bonus_percent=int(data.get("point_bonus_percent", 0)),
+                money_bonus_percent=int(data.get("money_bonus_percent", 0)),
+                bonus_description=str(data.get("bonus_description", "No station bonus.")),
+            )
+
+    def reset_stations(self) -> None:
+        for station in self.stations.values():
+            station.occupied_uid = None
+
+    def release_station_for_character(self, character: CharacterInstance) -> None:
+        if character.station_id is None:
+            return
+
+        station = self.stations.get(character.station_id)
+
+        if station is not None and station.occupied_uid == character.uid:
+            station.occupied_uid = None
+
+        character.station_id = None
+
+    def character_by_uid(self, uid: int) -> CharacterInstance | None:
+        location = self.character_location_by_uid(uid)
+
+        if location is None:
+            return None
+
+        return location[2]
+    
+        # what the code was for this function prior
+        # for room_name in self.ROOM_ORDER:
+        #     room = self.rooms[room_name]
+
+        #     if not room.unlocked:
+        #         continue
+
+        #     for character in room.occupants:
+        #         if character.uid == uid:
+        #             return character
+
+        # return None
+
+    def station_occupant(self, station_id: str) -> CharacterInstance | None:
+        station = self.stations.get(station_id)
+
+        if station is None or station.occupied_uid is None:
+            return None
+
+        return self.character_by_uid(station.occupied_uid)
+
+    def character_can_use_station(
+        self,
+        character: CharacterInstance,
+        station: StationState,
+    ) -> bool:
+        if not station.required_archetypes:
+            return True
+
+        return self.character_matches_any_archetype(
+            character,
+            station.required_archetypes,
+        )
+
+    def character_index_in_room_by_uid(self, room_name: str, uid: int) -> int | None:
+        if room_name not in self.rooms:
+            return None
+
+        room = self.rooms[room_name]
+
+        for index, character in enumerate(room.occupants):
+            if character.uid == uid:
+                return index
 
         return None
 
@@ -163,8 +939,8 @@ class GameState:
             room.capacity for room in self.rooms.values() if room.unlocked
         )
 
-    def all_room_occupants(self) -> list[CharacterDef]:
-        occupants: list[CharacterDef] = []
+    def all_room_occupants(self) -> list[CharacterInstance]:
+        occupants: list[CharacterInstance] = []
 
         for room_name in self.ROOM_ORDER:
             room = self.rooms[room_name]
@@ -176,7 +952,12 @@ class GameState:
     def manor_has_occupants(self) -> bool:
         return any(room.occupants for room in self.rooms.values())
 
-    def can_accept_character(self, room_name: str, visited: Optional[set[str]] = None) -> bool:
+    def can_accept_character(
+        self,
+        room_name: str,
+        character: CharacterInstance | None = None,
+        visited: Optional[set[str]] = None,
+    ) -> bool:
         if visited is None:
             visited = set()
 
@@ -185,37 +966,61 @@ class GameState:
 
         visited.add(room_name)
 
+        if room_name not in self.rooms:
+            return False
+
         room = self.rooms[room_name]
 
         if not room.unlocked:
             return False
 
-        if room.has_space():
-            return True
+        if character is None:
+            # Broad check used before the exact drawn character is known.
+            if len(room.occupants) < room.capacity:
+                return True
+        else:
+            if self.character_can_fit_in_room(room_name, character):
+                return True
 
         for exit_name in room.exits:
-            if exit_name in self.rooms and self.can_accept_character(exit_name, visited):
+            if exit_name in self.rooms and self.can_accept_character(
+                exit_name,
+                character,
+                visited,
+            ):
                 return True
 
         return False
 
-    def insert_character_into_room(self, room_name: str, character: CharacterDef) -> bool:
+    def insert_character_into_room(
+        self,
+        room_name: str,
+        character: CharacterInstance,
+    ) -> bool:
+        if room_name not in self.rooms:
+            return False
+
         room = self.rooms[room_name]
 
         if not room.unlocked:
             return False
 
-        # Occupants are stored from entry side to exit side.
-        # New characters enter at the front.
-        # If the room overflows, the character at the exit side gets pushed out.
+        # Characters entering a room go to the entry side first.
         room.occupants.insert(0, character)
 
-        if len(room.occupants) <= room.capacity:
+        # If this character qualifies for an empty station in this room,
+        # they automatically take that station.
+        self.auto_station_character_if_possible(room_name, character)
+
+        if not self.room_needs_overflow(room_name):
             return True
 
-        pushed_character = room.occupants.pop()
+        pushed_character = self.pop_exit_character_from_room(room_name)
 
-        exit_name = self.choose_overflow_exit(room)
+        if pushed_character is None:
+            return False
+
+        exit_name = self.choose_overflow_exit(room, pushed_character)
 
         if exit_name is None:
             # Safety fallback. This should be avoided by can_accept_character().
@@ -224,11 +1029,16 @@ class GameState:
 
         return self.insert_character_into_room(exit_name, pushed_character)
 
-    def choose_overflow_exit(self, room: RoomState) -> Optional[str]:
+    def choose_overflow_exit(
+        self,
+        room: RoomState,
+        character: CharacterInstance,
+    ) -> Optional[str]:
         valid_exits = [
             exit_name
             for exit_name in room.exits
-            if exit_name in self.rooms and self.can_accept_character(exit_name)
+            if exit_name in self.rooms
+            and self.can_accept_character(exit_name, character)
         ]
 
         if not valid_exits:
@@ -242,6 +1052,8 @@ class GameState:
         return chosen_exit
 
     def reset_room_occupants_for_round(self) -> None:
+        self.reset_stations()
+
         for room in self.rooms.values():
             room.clear()
 
@@ -249,6 +1061,31 @@ class GameState:
             # when two exits are available, then alternates afterward.
             if room.exits:
                 room.next_exit_index = self.rng.randrange(len(room.exits))
+
+    def create_character_instance(self, character_def: CharacterDef) -> CharacterInstance:
+        character = CharacterInstance(
+            uid=self.next_character_uid,
+            definition=character_def,
+        )
+        self.next_character_uid += 1
+        return character
+    
+    def ability_name_for_character(self, character) -> str | None:
+        if character is None:
+            return None
+
+        ability_name = getattr(character, "ability_name", None)
+        if ability_name:
+            return ability_name
+
+        definition = getattr(character, "definition", None)
+        if definition is None:
+            return None
+
+        return (
+            getattr(definition, "ability_name", None)
+            or getattr(definition, "ability", None)
+        )
 
     # ---------- Round flow ----------
 
@@ -258,6 +1095,11 @@ class GameState:
         self.round_points = 0
         self.round_money = 0
         self.negative_count = 0
+
+        self.draws_this_round = 0
+        self.draws_since_move_opportunity = 0
+        self.move_opportunity_available = False
+        self.moves_remaining = 0
 
         self.round_draw_counts = Counter()
 
@@ -279,23 +1121,21 @@ class GameState:
             )
 
         if not self.round_draw_pool:
-            return self.bank_round(
-                "No characters remain in the draw pool, so the round was banked automatically."
-            )
+            return self.finish_round_when_no_draws_remain()
 
         index = self.rng.randrange(len(self.round_draw_pool))
-        character = self.round_draw_pool.pop(index)
+        character_def = self.round_draw_pool.pop(index)
+        character = self.create_character_instance(character_def)
 
         placed_successfully = self.insert_character_into_room("Main Hall", character)
 
         if not placed_successfully:
-            self.round_draw_pool.append(character)
+            self.round_draw_pool.append(character_def)
             return self.bank_round(
-                "No valid overflow path was available, so the round was banked automatically."
+            "No valid overflow path was available, so the round was banked automatically."
             )
 
-        self.round_points += character.points
-        self.round_money += character.money
+        self.update_round_rewards_from_rooms()
 
         self.round_draw_counts[character.name] += 1
         self.run_draw_counts[character.name] += 1
@@ -311,22 +1151,53 @@ class GameState:
         if danger_room is not None:
             expel_message = self.expel_room(danger_room)
 
+            if not self.round_draw_pool:
+                return (
+                    character_message
+                    + "\n"
+                    + expel_message
+                    + "\n"
+                    + self.finish_round_when_no_draws_remain()
+                )
+
+            move_message = self.record_successful_draw_for_move_opportunity()
+
             return (
                 character_message
                 + "\n"
                 + expel_message
                 + f"\nCurrent round after expulsion: {self.round_points} points, ${self.round_money}."
+                + move_message
             )
+        
+        if not self.round_draw_pool:
+            return character_message + "\n" + self.finish_round_when_no_draws_remain()
 
         if not self.can_accept_character("Main Hall"):
             return character_message + "\n" + self.bank_round(
                 "The manor is full, so the round was banked automatically."
             )
 
+        move_message = self.record_successful_draw_for_move_opportunity()
+
         return (
             f"{character_message} "
             f"Current round: {self.round_points} points, ${self.round_money}."
+            f"{move_message}"
         )
+
+
+    def finish_round_when_no_draws_remain(self) -> str:
+        if self.manor_has_occupants():
+            return self.bank_round(
+                "No characters remain in the draw pool, so the round was banked automatically."
+            )
+
+        return self._finish_round(
+            "No characters remain in the draw pool and the manor is empty. "
+            "The round ended with no rewards banked."
+        )
+
 
     def bank_round(self, reason: str = "You ended the round safely.") -> str:
         if self.phase != Phase.ROUND:
@@ -369,6 +1240,9 @@ class GameState:
     def _finish_round(self, message: str) -> str:
         self.last_round_draw_counts = self.round_draw_counts.copy()
         self.round_draw_pool = []
+
+        self.move_opportunity_available = False
+        self.moves_remaining = 0
 
         if self.current_round >= self.TOTAL_ROUNDS:
             self.phase = Phase.GAME_OVER
@@ -478,6 +1352,24 @@ class GameState:
 
     # ---------- Reports and helpers ----------
 
+
+    def remove_character_from_manor_by_uid(
+        self,
+        target_uid: int,
+    ) -> tuple[str, CharacterInstance] | None:
+        location = self.character_location_by_uid(target_uid)
+
+        if location is None:
+            return None
+
+        room_name, index, character = location
+        room = self.rooms[room_name]
+
+        self.release_station_for_character(character)
+        removed_character = room.occupants.pop(index)
+
+        return room_name, removed_character
+
     def pool_counts(self, pool: list[CharacterDef]) -> Counter:
         return Counter(character.name for character in pool)
 
@@ -501,11 +1393,13 @@ class GameState:
                 names = "Empty"
 
             negatives = self.room_negative_count(room_name)
+            bonus_text = self.room_bonus_description(room_name)
 
             lines.append(
                 f"  {room.name}: {len(room.occupants)}/{room.capacity} | "
                 f"Negatives: {negatives}/{self.NEGATIVE_LIMIT} | {names}"
             )
+            lines.append(f"    Bonus: {bonus_text}")
 
         return "\n".join(lines)
 
@@ -551,13 +1445,24 @@ class GameState:
             pulled_last_round = self.last_round_draw_counts.get(name, 0)
             pulled_this_run = self.run_draw_counts.get(name, 0)
 
+            sample_character = next(
+                character for character in self.owned_pool if character.name == name
+            )
+
+            archetypes = ", ".join(sample_character.archetypes) if sample_character.archetypes else "None"
+
             lines.append(
                 f"{name}: owned x{owned}, remaining x{remaining}, "
                 f"chance now {chance_now:.1f}%"
             )
             lines.append(
-                f"  Pulled this round x{pulled_this_round}, "
-                f"last round x{pulled_last_round}, run total x{pulled_this_run}"
+                f"  Class: {sample_character.character_class} | "
+                f"Archetypes: {archetypes} | "
+                f"Ability: {sample_character.ability_name}"
+            )
+            lines.append(
+                f"  Pulled this round x{pulled_this_round} "
+                
             )
 
         return "\n".join(lines)
@@ -575,11 +1480,18 @@ class GameState:
             owned = self.shop_purchase_counts[character.name]
             trait = "NEGATIVE" if character.negative else "SAFE"
 
+            archetypes = ", ".join(character.archetypes) if character.archetypes else "None"
+
             lines.append(
                 f"{index}. {character.name} | "
                 f"Cost: {character.cost} pts | "
                 f"Owned: {owned}/{character.max_owned} | "
                 f"+{character.points} pts, +${character.money} | {trait}"
+            )
+            lines.append(
+                f"   Class: {character.character_class} | "
+                f"Archetypes: {archetypes} | "
+                f"Ability: {character.ability_name}"
             )
 
         lines.append("")
