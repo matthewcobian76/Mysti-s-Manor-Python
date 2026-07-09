@@ -1,6 +1,8 @@
 from game.models import CharacterDef
 
 
+# STARTING_POOL_PLAN defines the characters every new game begins with.
+# Each tuple is (character definition, number of copies).
 STARTING_POOL_PLAN = [
     (
         CharacterDef(
@@ -70,6 +72,9 @@ STARTING_POOL_PLAN = [
 ]
 
 
+# SHOP_CATALOG defines characters that can be purchased between rounds.
+# ability_name may reference future abilities, but only abilities listed in
+# GameState.IMPLEMENTED_ACTIVE_ABILITIES are currently clickable in-game.
 SHOP_CATALOG = [
     CharacterDef(
         name="Noble Guest",
@@ -103,7 +108,7 @@ SHOP_CATALOG = [
         character_class="Mover",
         archetypes=("Spooky", "Historical", "Noble"),
         ability_name="Boot",
-        ability_description="Later, this character may be able to force another character out of a room.",
+        ability_description="Once per round, this character can kick another character out of the manor.",
         cost=75,
         max_owned=4,
     ),

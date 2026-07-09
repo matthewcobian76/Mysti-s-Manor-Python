@@ -12,6 +12,13 @@ class Phase(Enum):
 
 @dataclass(frozen=True)
 class CharacterDef:
+    """Permanent character data shared by every copy of that character.
+
+    CharacterDef objects live in the catalog and owned pool. They should not
+    track per-round state, because several drawn copies of the same character
+    can exist at different times.
+    """
+
     name: str
     points: int
     money: int
@@ -31,6 +38,13 @@ class CharacterDef:
 
 @dataclass
 class CharacterInstance:
+    """One drawn copy of a CharacterDef during a round.
+
+    This is where temporary state belongs. For example, if one Haunted Knight
+    uses Boot, only that drawn instance becomes exhausted; future Haunted
+    Knights created from the same CharacterDef can still use their own ability.
+    """
+
     uid: int
     definition: CharacterDef
     station_id: str | None = None
@@ -79,6 +93,8 @@ class CharacterInstance:
 
 @dataclass
 class StationState:
+    """A reserved room slot that can hold a matching character for bonuses."""
+
     station_id: str
     room_name: str
     label: str
@@ -93,6 +109,8 @@ class StationState:
 
 @dataclass
 class RoomState:
+    """Runtime state for one manor room."""
+
     name: str
     capacity: int
     unlocked: bool

@@ -123,9 +123,10 @@ class PygameApp:
         self.station_drop_hitboxes = []
         self.station_character_hitboxes = []
 
+        # Ability mode uses full character-card hitboxes. The small icon is a
+        # visual cue only, which is easier to click and matches the current UI.
         self.ability_mode = False
         self.selected_ability_user_uid: int | None = None
-        self.ability_icon_hitboxes = []
         self.ability_user_hitboxes = []
 
 
@@ -181,21 +182,23 @@ class PygameApp:
                 if event.key == pygame.K_ESCAPE:
                     if self.ability_mode:
                         self.exit_ability_mode()
+                        continue
                     elif self.rearrange_mode:
                         self.exit_rearrange_mode()
+                        continue
                     elif self.show_pool_screen:
                         self.show_pool_screen = False
-                    if self.rearrange_mode:
-                        self.exit_rearrange_mode()
-                    elif self.show_pool_screen:
-                        self.show_pool_screen = False
+                        continue
                     elif self.show_upgrade_screen:
                         self.show_upgrade_screen = False
+                        continue
                     elif self.show_move_screen:
                         self.show_move_screen = False
                         self.selected_move_location = None
+                        continue
                     else:
                         self.running = False
+                        return
 
                 elif event.key == pygame.K_r:
                     self.toggle_rearrange_mode()
@@ -259,7 +262,7 @@ class PygameApp:
 
     def find_character_hitbox_at_pos(self, pos: tuple[int, int]):
         # Stationed characters should be checked first because their station
-        # cards may overlap normal room slots.
+        # cards overlap normal room slots, something to fix later. For now, this is a simple workaround.
         for rect, room_name, occupant_index, character in reversed(self.station_character_hitboxes):
             if rect.collidepoint(pos):
                 return room_name, occupant_index, character
@@ -270,14 +273,13 @@ class PygameApp:
 
         return None
     
-    def find_ability_icon_at_pos(self, pos: tuple[int, int]):
-        for rect, character in reversed(self.ability_icon_hitboxes):
-            if rect.collidepoint(pos):
-                return character
-
-        return None
-
     def handle_ability_mouse_event(self, event: pygame.event.Event) -> bool:
+        """Handle active ability selection and targeting.
+
+        First click: choose a character card with a usable ability.
+        Second click: choose the target character card for that ability.
+        """
+
         if self.game.phase != Phase.ROUND:
             return False
 
@@ -687,7 +689,7 @@ class PygameApp:
             self.buttons = []
             self.draw_upgrade_overlay()
 
-    # ---------- Screen actions ----------
+    # Available Screen actions shown in the bottom buttons of the main game screen 
 
     def draw_character(self) -> None:
         self.message = self.game.draw_character()
@@ -738,7 +740,7 @@ class PygameApp:
         self.show_move_screen = False
         self.selected_move_location = None
 
-    # ---------- Main round screen ----------
+    # Main round screen, what the bulk of the game looks like
 
     def draw_round_screen(self) -> None:
         draw_text(self.screen, "Mysti's Manor", self.title_font, TEXT, (32, 24))
@@ -749,9 +751,7 @@ class PygameApp:
         draw_text(self.screen, "Manor Layout", self.font, TEXT, (50, 130))
 
         self.draw_manor_rooms(pygame.Rect(50, 160, 790, 350))
-        if self.rearrange_mode:
-            self.draw_rearrange_banner()
-            self.draw_station_hover_tooltip()
+
         if self.ability_mode:
             self.draw_ability_banner()
         elif self.rearrange_mode:
@@ -839,7 +839,6 @@ class PygameApp:
         self.room_drop_hitboxes = []
         self.station_drop_hitboxes = []
         self.station_character_hitboxes = []
-        self.ability_icon_hitboxes = []
         self.ability_user_hitboxes = []
 
         main_hall_rect = pygame.Rect(area.x, area.y, 500, 330)
@@ -931,6 +930,12 @@ class PygameApp:
         self.draw_room_stations(room_name, rect)
 
     def draw_room_card_grid(self, room_name: str, area: pygame.Rect, columns: int) -> None:
+        """Draw only the normal slots for a room.
+
+        Stations reserve part of the room's capacity, so they are drawn
+        separately by draw_room_stations().
+        """
+
         room = self.game.rooms[room_name]
 
         normal_occupants = [
@@ -1003,6 +1008,8 @@ class PygameApp:
         room_name: str,
         selected: bool = False,
     ) -> None:
+        """Draw one normal or stationed character card."""
+
         if character is None:
             pygame.draw.rect(self.screen, CARD_EMPTY, rect, border_radius=6)
             pygame.draw.rect(self.screen, BORDER, rect, width=1, border_radius=6)
@@ -1014,17 +1021,6 @@ class PygameApp:
                 MUTED_TEXT,
                 rect.inflate(-4, -4),
             )
-            return
-            if (
-                self.game.phase == Phase.ROUND
-                and not self.rearrange_mode
-                and not self.ability_mode
-                and self.game.character_has_usable_ability(character)
-            ):
-                self.ability_user_hitboxes.append((rect.copy(), character))
-
-            self.draw_ability_icon(rect, character)
-            self.draw_ability_hover_border(rect, character)
             return
         
 
@@ -1101,6 +1097,8 @@ class PygameApp:
         self.draw_ability_hover_border(rect, character)
 
     def draw_ability_hover_border(self, rect: pygame.Rect, character) -> None:
+        """Highlight ability users and valid ability targets under the mouse."""
+
         if character is None:
             return
 
@@ -1296,7 +1294,7 @@ class PygameApp:
         )
         draw_text_centered(self.screen, trait, self.small_font, accent, trait_rect)
 
-    # ---------- Shop screen ----------
+    #  The Shop screen, how the panels for the purchasable characters and room space is located
 
     def draw_shop_screen(self) -> None:
         draw_text(self.screen, "Mysti's Manor - Shop", self.title_font, TEXT, (32, 24))
@@ -1504,7 +1502,7 @@ class PygameApp:
 
         return self.game.money >= cost
 
-    # ---------- Game over screen ----------
+    # Game over screen area focused down below
 
     def draw_game_over_screen(self) -> None:
         draw_text(self.screen, "Run Complete!", self.title_font, TEXT, (32, 24))
@@ -1539,7 +1537,7 @@ class PygameApp:
     def quit_game(self) -> None:
         self.running = False
 
-    # ---------- Pool overlay ----------
+    # The Pool overlay regarding what characters are around and their odds of being drawn 
 
     def draw_pool_overlay(self) -> None:
         overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
@@ -1582,7 +1580,7 @@ class PygameApp:
             self.close_pool_screen,
         )
 
-    # ---------- Shared drawing ----------
+    #  Shared drawing UI of the game itself, like the top stats and message box, and some helper functions for drawing cards and ability icons.
 
     def draw_top_stats(self) -> None:
         stats = (
@@ -1621,6 +1619,8 @@ class PygameApp:
 
 
     def draw_ability_icon(self, card_rect: pygame.Rect, character) -> None:
+        """Draw the small ability marker on cards with unused abilities."""
+
         if character is None:
             return
 
@@ -1650,11 +1650,6 @@ class PygameApp:
             TEXT,
             icon_rect,
         )
-
-        if not self.rearrange_mode:
-            self.ability_icon_hitboxes.append((icon_rect.copy(), character))
-
-
 
     def add_button(
         self,
@@ -1776,6 +1771,12 @@ class PygameApp:
         return results
 
     def draw_room_stations(self, room_name: str, room_rect: pygame.Rect) -> None:
+        """Draw reserved station slots for a room.
+
+        Occupied stations reuse draw_room_slot_card(), so station occupants get
+        the same ability icons and hover behavior as normal room occupants.
+        """
+
         room = self.game.rooms[room_name]
 
         if not room.unlocked:
