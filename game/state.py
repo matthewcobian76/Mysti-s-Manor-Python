@@ -1,4 +1,6 @@
 from collections import Counter
+from email.mime import message
+from operator import index
 from random import Random
 from typing import Optional
 
@@ -414,23 +416,36 @@ class GameState:
 
         return False
 
-    def use_active_ability(self, user_uid: int, target_uid: int) -> str:
-        """Dispatch an active ability from a user to a selected target."""
+    def use_active_ability(
+        self,
+        user_uid: int,
+        target_uid: int,
+    ) -> str:
+        """Dispatch an active ability and check round flow."""
 
         user = self.character_by_uid(user_uid)
 
         if user is None:
             return "That ability user is no longer in the manor."
 
+        if not self.can_target_active_ability(user_uid, target_uid):
+            return "Invalid target for this ability."
+
         ability_name = self.ability_name_for_character(user)
 
         if ability_name == "Boot":
-            return self.use_boot_ability(user_uid, target_uid)
+            message = self.use_boot_ability(user_uid, target_uid)
 
-        if ability_name == "Pacify":
-            return self.use_pacify_ability(user_uid, target_uid)
+        elif ability_name == "Pacify":
+            message = self.use_pacify_ability(user_uid, target_uid)
 
-        return f"{ability_name} has not been implemented yet."
+        else:
+            return f"{ability_name} has not been implemented yet."
+
+        # Check what actions are still possible after using the ability.
+        ending = self.resolve_round_if_blocked()
+
+        return message + ("\n" + ending if ending else "")
 
 
     def has_usable_abilities(self) -> bool:
@@ -569,7 +584,9 @@ class GameState:
         else:
             message += "\nRearrange opportunity finished."
 
-        return message
+        ending = self.resolve_round_if_blocked()
+
+        return message + ("\n" + ending if ending else "")
 
     def move_character_to_room(
         self,
@@ -627,7 +644,9 @@ class GameState:
         else:
             message += "\nRearrange opportunity finished."
 
-        return message
+        ending = self.resolve_round_if_blocked()
+
+        return message + ("\n" + ending if ending else "")
 
     def skip_move_opportunity(self) -> str:
         if not self.move_opportunity_available:
@@ -761,7 +780,7 @@ class GameState:
     def first_available_station_for_character(
         self,
         room_name: str,
-        character: CharacterInstance,
+        character: CharacterDef | CharacterInstance,
     ) -> StationState | None:
         for station_id in self.station_ids_for_room(room_name):
             station = self.stations[station_id]
@@ -799,7 +818,7 @@ class GameState:
     def character_can_fit_in_room(
         self,
         room_name: str,
-        character: CharacterInstance,
+        character: CharacterDef |CharacterInstance,
     ) -> bool:
         if room_name not in self.rooms:
             return False
@@ -967,7 +986,7 @@ class GameState:
 
     def character_can_use_station(
         self,
-        character: CharacterInstance,
+        character: CharacterDef |CharacterInstance,
         station: StationState,
     ) -> bool:
         if not station.required_archetypes:
@@ -1037,49 +1056,41 @@ class GameState:
     def can_accept_character(
         self,
         room_name: str,
-        character: CharacterInstance | None = None,
+        character: CharacterDef | CharacterInstance | None = None,
         visited: Optional[set[str]] = None,
     ) -> bool:
-        """Return True if a character can enter this room or one of its exits.
+        """Check a possible entry without changing rooms or stations."""
 
-        When character is None, this is a broad pre-draw check. When a concrete
-        CharacterInstance is provided, stations and normal slots are evaluated
-        using that character's archetypes.
-        """
+        # Without a specific guest, check whether any remaining guest can enter.
+        if character is None:
+            return any(
+                self.can_accept_character(room_name, candidate, visited)
+                for candidate in self.round_draw_pool
+            )
 
-        if visited is None:
-            visited = set()
+        # Prevent repeatedly checking the same room along one path.
+        visited = set() if visited is None else set(visited)
 
-        if room_name in visited:
+        room = self.rooms.get(room_name)
+
+        if room is None or not room.unlocked or room_name in visited:
             return False
 
         visited.add(room_name)
 
-        if room_name not in self.rooms:
-            return False
+        # Check ordinary spaces and eligible stations.
+        if self.character_can_fit_in_room(room_name, character):
+            return True
 
-        room = self.rooms[room_name]
+        # The guest at the exit side gets pushed into another room,
+        # not necessarily the newly drawn character.
+        normal = self.normal_occupants_in_room(room_name)
+        pushed = normal[-1] if normal else character
 
-        if not room.unlocked:
-            return False
-
-        if character is None:
-            # Broad check used before the exact drawn character is known.
-            if len(room.occupants) < room.capacity:
-                return True
-        else:
-            if self.character_can_fit_in_room(room_name, character):
-                return True
-
-        for exit_name in room.exits:
-            if exit_name in self.rooms and self.can_accept_character(
-                exit_name,
-                character,
-                visited,
-            ):
-                return True
-
-        return False
+        return any(
+            self.can_accept_character(exit_name, pushed, visited)
+            for exit_name in room.exits
+        )
 
     def insert_character_into_room(
         self,
@@ -1192,7 +1203,30 @@ class GameState:
         # Each round starts with a fresh copy of the owned pool.
         self.round_draw_pool = list(self.owned_pool)
 
+        # Remember a randomly selected guest if placement is blocked.
+        self.pending_draw_index: int | None = None
+
         self.update_total_capacity()
+
+    def draw_block_reason(self) -> str | None:
+        """Return a reason when no ordinary draw can currently proceed."""
+
+        if not self.round_draw_pool:
+            return "No characters remain in the draw pool."
+
+        # If a guest is waiting, check whether that specific guest can enter.
+        if self.pending_draw_index is not None:
+            candidate = self.round_draw_pool[self.pending_draw_index]
+
+            if not self.can_accept_character("Main Hall", candidate):
+                return "The next guest has no valid space."
+
+        # Otherwise, check whether any remaining guest can enter.
+        elif not self.can_accept_character("Main Hall"):
+            return "No remaining guest can fit in the manor."
+
+        # Drawing is available.
+        return None
 
     def resolve_round_if_blocked(self) -> str:
         """Keep the round open for legal abilities; otherwise settle it."""
@@ -1228,88 +1262,104 @@ class GameState:
         if self.phase != Phase.ROUND:
             return "You can only draw during a round."
 
-        if not self.can_accept_character("Main Hall"):
-            return self.bank_round(
-                "No room in the manor can accept another character, so the round was banked automatically."
+        # Check whether drawing is currently possible.
+        if self.draw_block_reason() is not None:
+            return self.resolve_round_if_blocked()
+
+        # Select a random guest only if one is not already waiting.
+        if self.pending_draw_index is None:
+            self.pending_draw_index = self.rng.randrange(
+                len(self.round_draw_pool)
             )
 
-        if not self.round_draw_pool:
-            return self.finish_round_when_no_draws_remain()
+        index = self.pending_draw_index
+        character_def = self.round_draw_pool[index]
 
-        index = self.rng.randrange(len(self.round_draw_pool))
-        character_def = self.round_draw_pool.pop(index)
+        # Verify placement before modifying the manor.
+        if not self.can_accept_character("Main Hall", character_def):
+            return self.resolve_round_if_blocked()
+
+        # Save placement information in case insertion unexpectedly fails.
+        room_snapshot = {
+            name: (list(room.occupants), room.next_exit_index)
+            for name, room in self.rooms.items()
+        }
+
+        character_snapshot = [
+            (c, c.station_id)
+            for c in self.all_room_occupants()
+        ]
+
+        station_snapshot = {
+            sid: station.occupied_uid
+            for sid, station in self.stations.items()
+        }
+
+        # Create and attempt to place the new character.
         character = self.create_character_instance(character_def)
 
-        placed_successfully = self.insert_character_into_room("Main Hall", character)
+        if not self.insert_character_into_room("Main Hall", character):
 
-        if not placed_successfully:
-            self.round_draw_pool.append(character_def)
-            return self.bank_round(
-            "No valid overflow path was available, so the round was banked automatically."
+            # Restore room occupants and overflow directions.
+            for name, (occupants, exit_index) in room_snapshot.items():
+                self.rooms[name].occupants[:] = occupants
+                self.rooms[name].next_exit_index = exit_index
+
+            # Restore previous station assignments.
+            for existing, station_id in character_snapshot:
+                existing.station_id = station_id
+
+            for sid, uid in station_snapshot.items():
+                self.stations[sid].occupied_uid = uid
+
+            # Undo the creation of the unsuccessful character instance.
+            self.next_character_uid -= 1
+
+            return (
+                "Placement failed safely. "
+                "Use an ability, rearrange, or bank."
             )
 
-        self.update_round_rewards_from_rooms()
+        # Only remove the guest from the pool after successful placement.
+        self.round_draw_pool.pop(index)
+        self.pending_draw_index = None
 
+        # Record the successful draw.
         self.round_draw_counts[character.name] += 1
         self.run_draw_counts[character.name] += 1
 
-        if character.negative:
-            character_message = f"{character.name} entered the manor. They are NEGATIVE."
-        else:
-            character_message = f"{character.name} entered the manor."
+        message = f"{character.name} entered the manor."
 
+        if character.negative:
+            message += " They are NEGATIVE."
+
+        # Recalculate current rewards and danger.
+        self.update_round_rewards_from_rooms()
         self.negative_count = self.max_room_negative_count()
 
+        # Check whether a room needs to be cleared out.
         danger_room = self.room_at_negative_limit()
+
         if danger_room is not None:
-            expel_message = self.expel_room(danger_room)
+            message += "\n" + self.expel_room(danger_room)
 
-            if not self.round_draw_pool:
-                return (
-                    character_message
-                    + "\n"
-                    + expel_message
-                    + "\n"
-                    + self.finish_round_when_no_draws_remain()
-                )
+        # Advance the rearrangement opportunity counter.
+        message += self.record_successful_draw_for_move_opportunity()
 
-            move_message = self.record_successful_draw_for_move_opportunity()
-
-            return (
-                character_message
-                + "\n"
-                + expel_message
-                + f"\nCurrent round after expulsion: {self.round_points} points, ${self.round_money}."
-                + move_message
-            )
-        
-        if not self.round_draw_pool:
-            return character_message + "\n" + self.finish_round_when_no_draws_remain()
-
-        if not self.can_accept_character("Main Hall"):
-            return character_message + "\n" + self.bank_round(
-                "The manor is full, so the round was banked automatically."
-            )
-
-        move_message = self.record_successful_draw_for_move_opportunity()
-
-        return (
-            f"{character_message} "
-            f"Current round: {self.round_points} points, ${self.round_money}."
-            f"{move_message}"
+        message += (
+            f"\nCurrent round: {self.round_points} points, "
+            f"${self.round_money}."
         )
+
+        # Decide whether to continue or automatically end the round.
+        ending = self.resolve_round_if_blocked()
+
+        return message + ("\n" + ending if ending else "")
 
 
     def finish_round_when_no_draws_remain(self) -> str:
-        if self.manor_has_occupants():
-            return self.bank_round(
-                "No characters remain in the draw pool, so the round was banked automatically."
-            )
+        return self.resolve_round_if_blocked()
 
-        return self._finish_round(
-            "No characters remain in the draw pool and the manor is empty. "
-            "The round ended with no rewards banked."
-        )
 
 
     def bank_round(self, reason: str = "You ended the round safely.") -> str:
@@ -1353,6 +1403,7 @@ class GameState:
     def _finish_round(self, message: str) -> str:
         self.last_round_draw_counts = self.round_draw_counts.copy()
         self.round_draw_pool = []
+        self.pending_draw_index = None
 
         self.move_opportunity_available = False
         self.moves_remaining = 0
