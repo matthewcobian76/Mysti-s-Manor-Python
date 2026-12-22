@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 import pygame
+from pygame import event
 
 from game.models import Phase
 from game.state import GameState
@@ -274,63 +275,102 @@ class PygameApp:
         return None
     
     def handle_ability_mouse_event(self, event: pygame.event.Event) -> bool:
-        """Handle active ability selection and targeting.
+        """
+        Handle active ability selection and targeting.
 
-        First click: choose a character card with a usable ability.
-        Second click: choose the target character card for that ability.
+        First click: Select a character with a usable ability.
+        Second click: Select a valid target for that ability.
         """
 
+        # Abilities can only be used during an active round.
         if self.game.phase != Phase.ROUND:
             return False
 
-        if self.show_pool_screen or self.show_upgrade_screen or self.show_move_screen:
+        # Prevent ability interactions while other screens are open.
+        if (
+            self.show_pool_screen
+            or self.show_upgrade_screen
+            or self.show_move_screen
+        ):
             return False
 
+        # Rearrangement and ability targeting are separate modes.
         if self.rearrange_mode:
             return False
 
+        # Only respond to left mouse button clicks.
         if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
             return False
 
-        clicked_ability_user = self.find_ability_user_at_pos(event.pos)
+        # Find the character card underneath the mouse.
+        clicked_result = self.find_character_hitbox_at_pos(event.pos)
 
-        if clicked_ability_user is not None:
-            if self.game.character_has_usable_ability(clicked_ability_user):
-                self.ability_mode = True
-                self.selected_ability_user_uid = clicked_ability_user.uid
-                self.message = (
-                    f"{clicked_ability_user.name} selected.\n"
-                    f"Click a target for {clicked_ability_user.ability_name}, "
-                    f"or press Esc to cancel."
-                )
-                return True
-
+        # -----------------------------------------
+        # CASE 1: Already targeting with an ability.
+        # -----------------------------------------
         if self.ability_mode:
+
             if self.selected_ability_user_uid is None:
                 self.clear_ability_state()
                 return True
 
-            target_result = self.find_character_hitbox_at_pos(event.pos)
-
-            if target_result is None:
-                self.message = "Select a target character, or press Esc to cancel."
+            if clicked_result is None:
+                self.message = (
+                    "Select a target character, or press Esc to cancel."
+                )
                 return True
 
-            _, _, target = target_result
+            _, _, target = clicked_result
 
-            if target.uid == self.selected_ability_user_uid:
-                self.message = "Boot cannot target the character using it."
+            user_uid = self.selected_ability_user_uid
+
+            # Check whether this character is a valid target.
+            if not self.game.can_target_active_ability(
+                user_uid,
+                target.uid,
+            ):
+                self.message = (
+                    "Invalid target for this ability. "
+                    "Choose another character or press Esc."
+                )
                 return True
 
+            # Execute the selected ability.
             self.message = self.game.use_active_ability(
-                self.selected_ability_user_uid,
+                user_uid,
                 target.uid
             )
 
+            # Exit targeting mode after successful execution.
             self.clear_ability_state()
             return True
 
-        return False
+        # -----------------------------------------
+        # CASE 2: Selecting a new ability user.
+        # -----------------------------------------
+
+        if clicked_result is None:
+            return False
+
+        _, _, character = clicked_result
+
+        # Characters without usable abilities do nothing when clicked.
+        if not self.game.character_has_usable_ability(character):
+         return False
+
+        # Select this character as the ability user.
+        self.ability_mode = True
+        self.selected_ability_user_uid = character.uid
+
+        ability_name = self.game.ability_name_for_character(character)
+
+        self.message = (
+            f"{character.name} selected.\n"
+            f"Click a target for {ability_name}, "
+            f"or press Esc to cancel."
+        )
+
+        return True
 
 
     def find_room_drop_target_at_pos(self, pos: tuple[int, int]) -> str | None:
@@ -617,6 +657,38 @@ class PygameApp:
             status_rect,
         )
 
+    def draw_round_end_banner(self) -> None:
+        """Notify the player when only abilities and banking remain."""
+
+        banner_rect = pygame.Rect(30, 545, 830, 45)
+
+        pygame.draw.rect(
+            self.screen,
+            PANEL_DARK,
+            banner_rect,
+            border_radius=8,
+        )
+
+        pygame.draw.rect(
+            self.screen,
+            SELECTED_BORDER,
+            banner_rect,
+            width=2,
+            border_radius=8,
+        )
+
+        text = (
+            "Drawing unavailable. "
+            "Use an ability or bank the round."
+        )
+
+        draw_text_centered(
+            self.screen,
+            text,
+            self.small_font,
+            TEXT,
+            banner_rect.inflate(-12, -8),
+        )
 
     def draw_ability_banner(self) -> None:
         banner_rect = pygame.Rect(30, 545, 830, 45)
@@ -696,12 +768,14 @@ class PygameApp:
 
         if self.game.phase != Phase.ROUND:
             self.clear_ability_state()
+            self.exit_rearrange_mode()
 
     def bank_round(self) -> None:
         self.message = self.game.bank_round()
 
         if self.game.phase != Phase.ROUND:
             self.clear_ability_state()
+            self.exit_rearrange_mode()
 
     def open_pool_screen(self) -> None:
         self.show_pool_screen = True
@@ -757,6 +831,8 @@ class PygameApp:
         elif self.rearrange_mode:
             self.draw_rearrange_banner()
             self.draw_station_hover_tooltip()
+        elif self.game.draw_block_reason() is not None:
+            self.draw_round_end_banner()
 
         draw_panel(self.screen, pygame.Rect(890, 110, 360, 430))
         draw_text(self.screen, "Round Status", self.font, TEXT, (910, 130))
@@ -817,10 +893,21 @@ class PygameApp:
 
         self.draw_message_box()
 
+        draw_block_reason = self.game.draw_block_reason()
+
         self.add_button(
             pygame.Rect(50, 610, 220, 60),
-            "Draw Character",
+            (
+                "Draw Character"
+                if draw_block_reason is None
+                else "Draw Unavailable"
+            ),
             self.draw_character,
+            enabled=(
+                draw_block_reason is None
+                and not self.ability_mode
+                and not self.rearrange_mode
+            ),
         )
         self.add_button(
             pygame.Rect(290, 610, 220, 60),
@@ -980,10 +1067,12 @@ class PygameApp:
             if slot_index < len(normal_occupants):
                 actual_index, character = normal_occupants[slot_index]
 
-                if self.rearrange_mode or self.ability_mode:
-                    self.room_character_hitboxes.append(
-                        (card_rect.copy(), room_name, actual_index, character)
-                    )
+                # Every occupied character card has a registered hitbox.
+                # The current UI mode determines how clicks are interpreted.
+                #if self.rearrange_mode or self.ability_mode:
+                self.room_character_hitboxes.append(
+                    (card_rect.copy(), room_name, actual_index, character)
+                )
 
                 selected = self.dragging_move_location == (room_name, actual_index)
 
@@ -1025,7 +1114,10 @@ class PygameApp:
         
 
         accent = NEGATIVE_ACCENT if character.negative else SAFE_ACCENT
-        trait = "NEG" if character.negative else "SAFE"
+        if character.pacified:
+            trait = "PACIFIED"
+        else:
+            trait = "NEG" if character.negative else "SAFE"
 
         pygame.draw.rect(self.screen, CARD_BG, rect, border_radius=6)
         pygame.draw.rect(self.screen, accent, rect, width=2, border_radius=6)
@@ -1124,7 +1216,11 @@ class PygameApp:
         target_hover = (
             self.ability_mode
             and mouse_over
-            and character.uid != self.selected_ability_user_uid
+            and self.selected_ability_user_uid is not None
+            and self.game.can_target_active_ability(
+                self.selected_ability_user_uid,
+                character.uid,
+            )
         )
 
         if selected_user:
@@ -1809,7 +1905,7 @@ class PygameApp:
                     occupant.uid,
                 )
 
-                if (self.rearrange_mode or self.ability_mode) and occupant_index is not None:
+                if occupant_index is not None:
                     self.station_character_hitboxes.append(
                         (station_rect.copy(), room_name, occupant_index, occupant)
                     )

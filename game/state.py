@@ -7,13 +7,22 @@ from game.models import CharacterDef, CharacterInstance, Phase, RoomState, Stati
 
 
 class GameState:
+    """Owns the gameplay rules and round state for Mysti's Manor.
+
+    The Pygame layer should ask GameState what is legal, then call one of the
+    action methods here. Keeping the rules in this class prevents the UI from
+    becoming the source of truth for draw flow, room capacity, stations, and
+    active abilities.
+    """
+
     TOTAL_ROUNDS = 10
     NEGATIVE_LIMIT = 3
     MOVE_DRAW_INTERVAL = 5
     MOVE_TOKENS_PER_OPPORTUNITY = 2
 
-    # List of character ability names that have been implemented/tested and can be used in the game
-    IMPLEMENTED_ACTIVE_ABILITIES = {"Boot"}
+    # Only names in this set are clickable. Catalog entries can mention future
+    # abilities without enabling unfinished UI/gameplay.
+    IMPLEMENTED_ACTIVE_ABILITIES = {"Boot", "Pacify"}
 
     SHOP_OPTION_COUNT = 6
 
@@ -106,6 +115,8 @@ class GameState:
         return self.all_room_occupants()
     
     def create_character_instance(self, character_def: CharacterDef) -> CharacterInstance:
+        """Create one unique drawn copy of a catalog character."""
+
         instance = CharacterInstance(
             uid=self.next_character_uid,
             definition=character_def,
@@ -272,14 +283,17 @@ class GameState:
             return False
 
         # Moving within the same room does not need extra capacity.
-        # Moving from another room into this station still counts as entering that room.
-        if source_room_name != station.room_name and not destination_room.has_space():
+        # Moving from another room into a station still counts against that
+        # room's total capacity, but it does not need a normal slot.
+        if source_room_name != station.room_name and len(destination_room.occupants) >= destination_room.capacity:
             return False
 
         return True
     
 
     def character_has_usable_ability(self, character) -> bool:
+        """Return True if this drawn character has an unused active ability."""
+
         if character is None:
             return False
 
@@ -291,6 +305,8 @@ class GameState:
         )
     
     def can_use_boot_ability(self, user_uid: int, target_uid: int) -> bool:
+        """Boot removes a different character from the manor for this round."""
+
         if self.phase != Phase.ROUND:
             return False
 
@@ -334,8 +350,73 @@ class GameState:
             f"{target.name} was kicked out of the manor and will not return to the draw pool."
         )
 
+    def can_use_pacify_ability(
+        self,
+        user_uid: int,
+        target_uid: int,
+    ) -> bool:
+        # Abilities can only be used during an active round.
+        if self.phase != Phase.ROUND or user_uid == target_uid:
+            return False
+
+        user = self.character_by_uid(user_uid)
+        target = self.character_by_uid(target_uid)
+
+        if user is None or target is None:
+            return False
+
+        # The target must currently contribute to danger. Meaning you can't waste it on a character that isn't negative
+        return (
+            self.ability_name_for_character(user) == "Pacify"
+            and self.character_has_usable_ability(user)
+            and target.negative
+        )
+
+    def use_pacify_ability(
+        self,
+        user_uid: int,
+        target_uid: int,
+    ) -> str:
+        if not self.can_use_pacify_ability(user_uid, target_uid):
+            return "Pacify requires another negative character."
+
+        user = self.character_by_uid(user_uid)
+        target = self.character_by_uid(target_uid)
+
+        # Temporarily remove the target's negative status.
+        target.pacified = True
+
+        # Exhaust only this instance of the ability user.
+        user.ability_used = True
+
+        # Refresh the manor's rewards and danger information.
+        self.update_round_rewards_from_rooms()
+        self.negative_count = self.max_room_negative_count()
+
+        return (
+            f"{user.name} pacified {target.name}.\n"
+            f"{target.name} is safe for the rest of this round."
+        )
+
+    def can_target_active_ability(
+        self,
+        user_uid: int,
+        target_uid: int,
+    ) -> bool:
+        user = self.character_by_uid(user_uid)
+        ability_name = self.ability_name_for_character(user)
+
+        if ability_name == "Boot":
+            return self.can_use_boot_ability(user_uid, target_uid)
+
+        if ability_name == "Pacify":
+            return self.can_use_pacify_ability(user_uid, target_uid)
+
+        return False
 
     def use_active_ability(self, user_uid: int, target_uid: int) -> str:
+        """Dispatch an active ability from a user to a selected target."""
+
         user = self.character_by_uid(user_uid)
 
         if user is None:
@@ -346,21 +427,26 @@ class GameState:
         if ability_name == "Boot":
             return self.use_boot_ability(user_uid, target_uid)
 
+        if ability_name == "Pacify":
+            return self.use_pacify_ability(user_uid, target_uid)
+
         return f"{ability_name} has not been implemented yet."
 
 
     def has_usable_abilities(self) -> bool:
-        for room_name in self.ROOM_ORDER:
-            room = self.rooms[room_name]
+        """Check whether an unused ability has a valid target. Will be increasingly important as development continues"""
 
-            if not room.unlocked:
-                continue
+        if self.phase != Phase.ROUND:
+            return False
 
-            for character in room.occupants:
-                if self.character_has_usable_ability(character):
-                    return True
+        occupants = self.all_room_occupants()
 
-        return False
+        return any(
+            self.can_target_active_ability(user.uid, target.uid)
+            for user in occupants
+            if self.character_has_usable_ability(user)
+            for target in occupants
+        )
 
 
     def character_location_by_uid(
@@ -422,7 +508,8 @@ class GameState:
         if source_index < 0 or source_index >= len(source_room.occupants):
             return False
 
-        # If moving within the same room, no extra capacity is needed.
+        # Dropping onto the room itself means "place this in a normal slot."
+        # Stations are separate reserved slots, so they are not counted here.
         if source_room_name != destination_room_name and not self.room_has_normal_space(destination_room_name):
             return False
 
@@ -589,6 +676,8 @@ class GameState:
         return station.bonus_description
     
     def station_ids_for_room(self, room_name: str) -> list[str]:
+        """Return station ids that reserve capacity inside a room."""
+
         return [
             station_id
             for station_id, station in self.stations.items()
@@ -601,6 +690,8 @@ class GameState:
 
 
     def normal_slot_capacity(self, room_name: str) -> int:
+        """Room capacity minus reserved station slots."""
+
         room = self.rooms[room_name]
         return max(0, room.capacity - self.station_count_for_room(room_name))
 
@@ -689,6 +780,8 @@ class GameState:
         room_name: str,
         character: CharacterInstance,
     ) -> bool:
+        """Place a newly-entered character into the first matching open station."""
+
         if character.station_id is not None:
             return False
 
@@ -774,6 +867,8 @@ class GameState:
         return None
 
     def room_needs_overflow(self, room_name: str) -> bool:
+        """Return True if total capacity or normal-slot capacity is exceeded."""
+
         room = self.rooms[room_name]
 
         if len(room.occupants) > room.capacity:
@@ -861,19 +956,6 @@ class GameState:
             return None
 
         return location[2]
-    
-        # what the code was for this function prior
-        # for room_name in self.ROOM_ORDER:
-        #     room = self.rooms[room_name]
-
-        #     if not room.unlocked:
-        #         continue
-
-        #     for character in room.occupants:
-        #         if character.uid == uid:
-        #             return character
-
-        # return None
 
     def station_occupant(self, station_id: str) -> CharacterInstance | None:
         station = self.stations.get(station_id)
@@ -908,7 +990,7 @@ class GameState:
 
         return None
 
-    # ---------- Room setup and room flow ----------
+    # How the room setup is and the room flow 
 
     def setup_rooms(self) -> None:
         self.rooms: dict[str, RoomState] = {
@@ -958,6 +1040,13 @@ class GameState:
         character: CharacterInstance | None = None,
         visited: Optional[set[str]] = None,
     ) -> bool:
+        """Return True if a character can enter this room or one of its exits.
+
+        When character is None, this is a broad pre-draw check. When a concrete
+        CharacterInstance is provided, stations and normal slots are evaluated
+        using that character's archetypes.
+        """
+
         if visited is None:
             visited = set()
 
@@ -1062,15 +1151,9 @@ class GameState:
             if room.exits:
                 room.next_exit_index = self.rng.randrange(len(room.exits))
 
-    def create_character_instance(self, character_def: CharacterDef) -> CharacterInstance:
-        character = CharacterInstance(
-            uid=self.next_character_uid,
-            definition=character_def,
-        )
-        self.next_character_uid += 1
-        return character
-    
     def ability_name_for_character(self, character) -> str | None:
+        """Read an ability name from either a CharacterInstance or CharacterDef."""
+
         if character is None:
             return None
 
@@ -1087,7 +1170,7 @@ class GameState:
             or getattr(definition, "ability", None)
         )
 
-    # ---------- Round flow ----------
+    # How the round flow works below
 
     def _start_round(self) -> None:
         self.phase = Phase.ROUND
@@ -1110,6 +1193,36 @@ class GameState:
         self.round_draw_pool = list(self.owned_pool)
 
         self.update_total_capacity()
+
+    def resolve_round_if_blocked(self) -> str:
+        """Keep the round open for legal abilities; otherwise settle it."""
+
+        if self.phase != Phase.ROUND:
+            return ""
+
+        reason = self.draw_block_reason()
+
+        # Ordinary drawing is still possible.
+        if reason is None:
+            return ""
+
+        # Allow the player to use their remaining abilities.
+        if self.has_usable_abilities():
+            return (
+                f"{reason} Use an available ability "
+                "or bank the round."
+            )
+
+        # No draws or abilities remain. Bank existing rewards.
+        if self.manor_has_occupants():
+            return self.bank_round(
+                f"{reason} Round banked automatically."
+            )
+
+        # Nothing remains in the manor.
+        return self._finish_round(
+            f"{reason} Round ended with no rewards."
+        )
 
     def draw_character(self) -> str:
         if self.phase != Phase.ROUND:
@@ -1260,7 +1373,7 @@ class GameState:
 
         return f"Round {self.current_round} begins."
 
-    # ---------- Shop ----------
+    #  Shop information found below
 
     def buy_shop_character(self, shop_index: int) -> str:
         if self.phase != Phase.SHOP:
@@ -1350,7 +1463,7 @@ class GameState:
 
         return f"{message} Total manor capacity is now {self.capacity}."
 
-    # ---------- Reports and helpers ----------
+    # General reports and helper functions
 
 
     def remove_character_from_manor_by_uid(

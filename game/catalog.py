@@ -144,7 +144,7 @@ SHOP_CATALOG = [
         character_class="Spirit",
         archetypes=("Spooky", "Lost"),
         ability_name="Pacify",
-        ability_description="Later, this character may reduce danger in a room despite being negative.",
+        ability_description="Once per round, this ability can pacify a negative character anywhere in the manor but keeping their rewards.",
         cost=45,
         max_owned=5,
     ),

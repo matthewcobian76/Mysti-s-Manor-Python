@@ -50,6 +50,9 @@ class CharacterInstance:
     station_id: str | None = None
     ability_used: bool = False
 
+    # Temporary safety for the round, doing this so other pacify copies of characters don't get affected
+    pacified: bool = False
+
     @property
     def name(self) -> str:
         return self.definition.name
@@ -64,7 +67,7 @@ class CharacterInstance:
 
     @property
     def negative(self) -> bool:
-        return self.definition.negative
+        return self.definition.negative and not self.pacified
 
     @property
     def cost(self) -> int:
