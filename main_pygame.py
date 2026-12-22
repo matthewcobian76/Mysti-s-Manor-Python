@@ -356,13 +356,23 @@ class PygameApp:
 
         # Characters without usable abilities do nothing when clicked.
         if not self.game.character_has_usable_ability(character):
-         return False
-
-        # Select this character as the ability user.
-        self.ability_mode = True
-        self.selected_ability_user_uid = character.uid
+            return False
 
         ability_name = self.game.ability_name_for_character(character)
+
+        # Untargeted abilities activate immediately.
+        if ability_name == "Purify":
+
+            self.message = self.game.use_active_ability(
+                character.uid
+            )
+
+            self.clear_ability_state()
+            return True
+
+        # Targeted abilities enter the existing targeting mode.
+        self.ability_mode = True
+        self.selected_ability_user_uid = character.uid
 
         self.message = (
             f"{character.name} selected.\n"
@@ -1706,6 +1716,7 @@ class PygameApp:
         labels = {
             "Boot": "B",
             "Pacify": "P",
+            "Purify": "PU",
             "Copy": "C",
             "Study": "S",
         }

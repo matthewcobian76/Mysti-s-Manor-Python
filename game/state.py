@@ -24,7 +24,7 @@ class GameState:
 
     # Only names in this set are clickable. Catalog entries can mention future
     # abilities without enabling unfinished UI/gameplay.
-    IMPLEMENTED_ACTIVE_ABILITIES = {"Boot", "Pacify"}
+    IMPLEMENTED_ACTIVE_ABILITIES = {"Boot", "Pacify", "Purify"}
 
     SHOP_OPTION_COUNT = 6
 
@@ -400,6 +400,77 @@ class GameState:
             f"{target.name} is safe for the rest of this round."
         )
 
+    def purify_targets(
+        self,
+        user_uid: int,
+    ) -> list[CharacterInstance]:
+        """Find all negative occupants in the Purifier's room."""
+
+        if self.phase != Phase.ROUND:
+            return []
+
+        location = self.character_location_by_uid(user_uid)
+
+        if location is None:
+            return []
+
+        room_name, _, user = location
+
+        if self.ability_name_for_character(user) != "Purify":
+            return []
+
+        if not self.character_has_usable_ability(user):
+            return []
+
+        room = self.rooms[room_name]
+
+        return [
+            character
+            for character in room.occupants
+            if character.negative
+        ]
+
+    def can_use_purify_ability(self, user_uid: int) -> bool:
+        """Purify requires at least one negative occupant."""
+
+        return bool(self.purify_targets(user_uid))
+
+    def use_purify_ability(self, user_uid: int) -> str:
+        """Pacify every negative character in the user's room."""
+
+        targets = self.purify_targets(user_uid)
+
+        if not targets:
+            return (
+                "Purify is unavailable. "
+                "The room must contain a negative character "
+                "and the ability must be unused."
+            )
+
+        location = self.character_location_by_uid(user_uid)
+
+        if location is None:
+            return "Purifier is no longer in the manor."
+
+        room_name, _, user = location
+
+        # Pacify each negative character in this room.
+        for character in targets:
+            character.pacified = True
+
+        # Exhaust the ability only after successful activation.
+        user.ability_used = True
+
+        # Update rewards and danger counts.
+        self.update_round_rewards_from_rooms()
+        self.negative_count = self.max_room_negative_count()
+
+        return (
+            f"{user.name} purified {len(targets)} "
+            f"character(s) in {room_name}.\n"
+            "Affected characters are safe for the rest of this round."
+        )
+
     def can_target_active_ability(
         self,
         user_uid: int,
@@ -419,49 +490,88 @@ class GameState:
     def use_active_ability(
         self,
         user_uid: int,
-        target_uid: int,
+        target_uid: int | None = None,
     ) -> str:
-        """Dispatch an active ability and check round flow."""
+        """Dispatch targeted and untargeted active abilities."""
 
         user = self.character_by_uid(user_uid)
 
         if user is None:
             return "That ability user is no longer in the manor."
 
-        if not self.can_target_active_ability(user_uid, target_uid):
-            return "Invalid target for this ability."
-
         ability_name = self.ability_name_for_character(user)
 
-        if ability_name == "Boot":
-            message = self.use_boot_ability(user_uid, target_uid)
+        # Abilities that do not require a selected target.
+        if ability_name == "Purify":
 
-        elif ability_name == "Pacify":
-            message = self.use_pacify_ability(user_uid, target_uid)
+            if target_uid is not None:
+                return "Purify does not require a selected target."
+
+            if not self.can_use_purify_ability(user_uid):
+                return "Purify has no valid targets or is exhausted."
+
+            message = self.use_purify_ability(user_uid)
+
+        # Abilities that require a selected character.
+        elif ability_name in {"Boot", "Pacify"}:
+
+            if target_uid is None:
+                return "This ability requires a target."
+
+            if not self.can_target_active_ability(
+                user_uid,
+                target_uid,
+            ):
+                return "Invalid target for this ability."
+
+            if ability_name == "Boot":
+                message = self.use_boot_ability(user_uid, target_uid)
+
+            else:
+                message = self.use_pacify_ability(user_uid, target_uid)
 
         else:
             return f"{ability_name} has not been implemented yet."
 
-        # Check what actions are still possible after using the ability.
+        # Recheck round-ending conditions after successful ability usage.
         ending = self.resolve_round_if_blocked()
 
         return message + ("\n" + ending if ending else "")
 
 
     def has_usable_abilities(self) -> bool:
-        """Check whether an unused ability has a valid target. Will be increasingly important as development continues"""
+        """Determine whether any active ability can actually be used."""
 
         if self.phase != Phase.ROUND:
             return False
 
         occupants = self.all_room_occupants()
 
-        return any(
-            self.can_target_active_ability(user.uid, target.uid)
-            for user in occupants
-            if self.character_has_usable_ability(user)
-            for target in occupants
-        )
+        for user in occupants:
+
+            if not self.character_has_usable_ability(user):
+                continue
+
+            ability_name = self.ability_name_for_character(user)
+
+            # Untargeted abilities.
+            if ability_name == "Purify":
+
+                if self.can_use_purify_ability(user.uid):
+                    return True
+
+            # Targeted abilities.
+            elif ability_name in {"Boot", "Pacify"}:
+
+                for target in occupants:
+
+                    if self.can_target_active_ability(
+                        user.uid,
+                        target.uid,
+                    ):
+                        return True
+
+        return False
 
 
     def character_location_by_uid(

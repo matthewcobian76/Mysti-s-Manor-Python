@@ -244,4 +244,20 @@ SHOP_CATALOG = [
         cost=25,
         max_owned=12,
     ),
+    CharacterDef(
+        name="Purifier",
+        points=15,
+        money=5,
+        negative=False,
+        character_class="Healer",
+        archetypes=("Helpful", "Magical"),
+        ability_name="Purify",
+        ability_description=(
+            "Once per round, pacify all negative characters "
+            "in this character's current room. "
+            "All affected characters retain their rewards."
+            ),
+        cost=85,
+        max_owned=3,
+    ),
 ]
